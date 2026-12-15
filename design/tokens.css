@@ -1,0 +1,33 @@
+:root {
+  color-scheme: dark;
+  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
+  --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
+  --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
+  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
+  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
+
+  /* Nord, from nordtheme/nord src/nord.css */
+  --nord0: #2e3440; --nord1: #3b4252; --nord2: #434c5e; --nord3: #4c566a;
+  --nord4: #d8dee9; --nord5: #e5e9f0; --nord6: #eceff4;
+  --nord8: #88c0d0; --nord9: #81a1c1;
+  --nord11: #bf616a; --nord14: #a3be8c;
+
+  /* roles: Polar Night grounds, Snow Storm ink, one Frost signal, Aurora for status only */
+  --color-paper: var(--nord0); --color-paper-2: var(--nord1); --color-paper-3: #282d37;
+  --color-ink: var(--nord6); --color-ink-2: var(--nord4);
+  --color-muted: #aab3c3;
+  --color-rule: var(--nord1); --color-rule-2: var(--nord3);
+  --color-field-edge: #7d8799;
+  --color-accent: var(--nord8); --color-accent-ink: var(--nord0); --color-focus: var(--nord8);
+  --color-ok: var(--nord14); --color-bad: #db8c94; --color-bad-edge: var(--nord11);
+  --color-error: #db8c94; --color-success: var(--nord14);
+  --color-chart-1: var(--nord8); --color-chart-2: var(--nord3); --color-chart-3: var(--nord2); --color-chart-4: #8f98aa;
+
+  --font-display: "Inter", "Noto Sans JP", "Yu Gothic UI", ui-sans-serif, system-ui, sans-serif; --font-body: var(--font-display);
+  --font-outlier: "JetBrains Mono", ui-monospace, monospace;
+  --radius-card: 8px; --radius-pill: 6px; --rule-hair: 1px;
+  --shadow-card: none;
+  --tracking-display: -0.02em; --display-weight: 500;
+}
