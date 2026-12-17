@@ -6,7 +6,21 @@ license.workspace = true
 publish.workspace = true
 description = "kuvert's runtime: SQLite store, intake from Hermes and Linear, Claude proposals, Hermes replies"
 
+[[bin]]
+name = "kuvert-headless"
+path = "src/bin/kuvert-headless.rs"
+
 [dependencies]
 kuvert-core = { path = "../kuvert-core" }
+kuvert-claude = { path = "../kuvert-claude" }
+kuvert-hermes = { path = "../kuvert-hermes" }
+kuvert-linear = { path = "../kuvert-linear" }
+kuvert-secrets = { path = "../kuvert-secrets" }
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+getrandom = "0.3"
+hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }

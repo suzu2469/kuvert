@@ -1,6 +1,17 @@
-//! kuvert の runtime: 保存先（SQLite）と、取り込み・提案・返事を動かすもの。画面（kuvert-app）はここに
-//! コマンドを送り、状態の写し（Snapshot）を受け取るだけ。
+//! kuvert's runtime: the SQLite store and the work that moves pending decisions in and answers out.
+//! The window (kuvert-app) sends commands to a [`runtime::Runtime`] and reads back the queue; it
+//! never touches SQLite, HTTP or tokio itself.
 //!
-//! - `store`: 状態・アウトボックス・処理済みの delivery_id を1トランザクションで書く保存先
+//! - `store`: state, outbox and processed webhook delivery ids, saved in one transaction
+//! - `runtime`: the runtime thread (Linear poller, Hermes webhook + reconcile, Claude proposals,
+//!   the outbox runner with B8's one automatic resend)
+//! - `claude`, `linear`, `hermes`: the anti-corruption layers between the adapters and the domain
+//! - `config`, `secrets`: where data lives; keys only in the credential store
 
+pub mod claude;
+pub mod config;
+pub mod hermes;
+pub mod linear;
+pub mod runtime;
+pub mod secrets;
 pub mod store;

@@ -62,6 +62,8 @@ pub enum Request {
     Remake(RemakeProposalCommand),
     /// 「送れなかった」の再試行
     Reply(EntryId),
+    /// 再接続: 鍵を確かめて（ReauthResult）から reconnect-source を進める
+    Reconnect(Source),
 }
 
 /// どのワークフローが、なぜ失敗したか（何も保存していない）

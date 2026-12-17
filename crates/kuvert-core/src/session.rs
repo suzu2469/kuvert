@@ -558,6 +558,11 @@ impl<E: Engine> Session<E> {
             .execute(Command::Reconnect(source, reauth), clock.now())
     }
 
+    /// 再接続を頼む（鍵を確かめるのは runtime）
+    pub fn request_reconnect(&mut self, source: Source) {
+        self.engine.request(Request::Reconnect(source));
+    }
+
     // ---------- 選んでいる項目 ----------
 
     fn visible_index(&self, id: &ItemId) -> Option<usize> {

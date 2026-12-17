@@ -3618,9 +3618,19 @@ dependencies = [
 name = "kuvert-runtime"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "chrono",
+ "getrandom 0.3.4",
+ "hex",
+ "kuvert-claude",
  "kuvert-core",
+ "kuvert-hermes",
+ "kuvert-linear",
+ "kuvert-secrets",
  "rusqlite",
+ "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
