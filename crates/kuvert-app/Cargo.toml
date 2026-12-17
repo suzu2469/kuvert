@@ -3,6 +3,7 @@ name = "kuvert-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "kuvert desktop app (GPUI)"
 
 [[bin]]

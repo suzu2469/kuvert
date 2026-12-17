@@ -1,0 +1,37 @@
+# cargo-about: third-party notices bundled with the installers.
+#   cargo about generate --locked --fail -c packaging/about.toml packaging/about.hbs -o target/THIRD_PARTY_NOTICES.txt
+# Generation fails when a dependency's license is not listed here or cannot be read.
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "CC0-1.0",
+    "0BSD",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+    "NCSA",
+]
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
+
+# gpui-kit-assets declares Apache-2.0 but embeds Lucide icons (ISC, with a
+# Feather-derived MIT part) into the binary; ship LICENSE-LUCIDE as well.
+[gpui-kit-assets.clarify]
+license = "Apache-2.0 AND ISC"
+
+[[gpui-kit-assets.clarify.files]]
+path = "LICENSE-LUCIDE"
+license = "ISC"
+checksum = "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57"

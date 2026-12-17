@@ -4,6 +4,6 @@
 
 - 取得元: https://tonenote.chendahuang.com/packs/tone/bundle.zip
 - スキルのハッシュ: b764b874c2ddbce4
-- ライセンス: MIT（`tone/pack.json` の `license`）
+- ライセンス: MIT（著作権表示と全文は同じフォルダの `LICENSE`。上流 https://github.com/realchendahuang/tonenote の `LICENSE` を写したもの）
 
 更新するときは同じ bundle から差し替える。このファイルは編集しない。上書きしたいものは `design/app.css` に書く。

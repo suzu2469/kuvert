@@ -12,6 +12,10 @@ Set-Location -LiteralPath $root
 cargo build --release --locked -p kuvert-app
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 
+# Bundled with the app (see packaging/windows/kuvert.iss).
+cargo about generate --locked --fail -c packaging/about.toml packaging/about.hbs -o target/THIRD_PARTY_NOTICES.txt
+if ($LASTEXITCODE -ne 0) { throw 'cargo about failed' }
+
 $version = ((Get-Content Cargo.toml) -match '^version = "(.+)"' | Select-Object -First 1) -replace '^version = "(.+)"$', '$1'
 
 function Find-Iscc {

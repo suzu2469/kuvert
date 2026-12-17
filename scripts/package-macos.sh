@@ -12,10 +12,14 @@ app=dist/kuvert.app
 dmg=out/kuvert-$tag-macos-arm64.dmg
 
 cargo build --release --locked -p kuvert-app
+cargo about generate --locked --fail -c packaging/about.toml packaging/about.hbs \
+  -o target/THIRD_PARTY_NOTICES.txt
 
 rm -rf dist
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" out
 cp target/release/kuvert "$app/Contents/MacOS/kuvert"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+cp target/THIRD_PARTY_NOTICES.txt "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

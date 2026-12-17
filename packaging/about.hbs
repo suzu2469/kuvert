@@ -1,0 +1,22 @@
+kuvert third-party notices
+
+kuvert is distributed under the MIT License (see LICENSE). It includes the
+following third-party software, each under the license reproduced below.
+The source code of every crate listed here is available from
+https://crates.io/crates/<name>/<version>.
+
+{{#each overview}}
+{{{name}}} ({{id}}): {{count}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{id}})
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+
+{{/each}}
