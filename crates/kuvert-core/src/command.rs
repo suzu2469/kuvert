@@ -117,11 +117,13 @@ pub fn execute(
     }
 }
 
-/// 世界の変化を当てる
-pub fn change(db: DecisionQueue, change: &Change) -> DecisionQueue {
-    match change {
+/// 世界の変化を当てる（保存するのは状態だけ。イベントは出さない）
+pub fn change(db: &DecisionQueue, change: &Change) -> Saved {
+    let db = db.clone();
+    let next = match change {
         Change::EditDraft(id, text) => db.edit_draft(id, text.clone()),
         Change::AnswerQuestion(id, index, answer) => db.answer_question(id, *index, answer.clone()),
         Change::Settings(settings) => db.change_settings(settings.clone()),
-    }
+    };
+    Saved::new(next, Vec::new())
 }

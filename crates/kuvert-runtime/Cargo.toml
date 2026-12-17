@@ -1,0 +1,12 @@
+[package]
+name = "kuvert-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "kuvert's runtime: SQLite store, intake from Hermes and Linear, Claude proposals, Hermes replies"
+
+[dependencies]
+kuvert-core = { path = "../kuvert-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2"

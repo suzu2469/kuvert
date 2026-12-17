@@ -63,7 +63,7 @@ impl Engine for MemoryEngine {
     }
 
     fn change(&mut self, c: Change) {
-        self.db = change(self.db.clone(), &c);
+        self.db = change(&self.db, &c).into_parts().0;
     }
 
     fn request(&mut self, request: Request) {

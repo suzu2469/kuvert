@@ -3,8 +3,8 @@
 
 use kuvert_core::command::WorkflowError;
 use kuvert_core::display::{
-    self, Button, button_for_key, button_label, buttons, confirm_category_label, confirm_view,
-    edit_count, is_ready, key_for, share_text, snooze_label, snooze_when, verb,
+    self, Button, button_for_key, buttons, confirm_category_label, confirm_view, edit_count,
+    is_ready, key_for, share_text, snooze_label, snooze_when, verb,
 };
 use kuvert_core::domain::answer_confirmation::ConfirmationAnswer;
 use kuvert_core::domain::choose_action::ChooseActionError;

@@ -323,7 +323,7 @@ impl Hermes {
 /// 直前の「各サービスに反映する」の補足（decision-queue.qnt の Note）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Note {
-    NoNote,
+    Quiet,
     NothingSent,
     AlreadyHandled,
     NotSentResolved,
@@ -358,7 +358,7 @@ impl World {
                 ..Hermes::default()
             },
             in_flight: None,
-            note: Note::NoNote,
+            note: Note::Quiet,
         }
     }
 
@@ -376,7 +376,7 @@ impl World {
             assert_eq!(self.db, before.0, "{e:?} saved state");
             assert_eq!(self.outbox, before.1, "{e:?} sent events");
         }
-        self.note = Note::NoNote;
+        self.note = Note::Quiet;
         result
     }
 
@@ -447,7 +447,7 @@ impl World {
                 let resolved = self.db.resolved_waits().contains(request.item_id());
                 let answer = self.hermes.receive(&request, source, resolved, mode);
                 self.in_flight = Some((request, answer));
-                self.note = Note::NoNote;
+                self.note = Note::Quiet;
             }
         }
     }
@@ -466,23 +466,27 @@ impl World {
     // 世界の変化（ワークフローではない）
 
     fn edit_draft(&mut self, item: &str, text: &str) {
-        self.db = kuvert_core::command::change(
-            self.db.clone(),
-            &Change::EditDraft(id(item), text.to_string()),
-        );
+        self.db =
+            kuvert_core::command::change(&self.db, &Change::EditDraft(id(item), text.to_string()))
+                .into_parts()
+                .0;
     }
 
     fn answer_question(&mut self, item: &str, index: usize, choice: usize) {
         self.db = kuvert_core::command::change(
-            self.db.clone(),
+            &self.db,
             &Change::AnswerQuestion(id(item), index, QuestionAnswer::Pick(choice)),
-        );
+        )
+        .into_parts()
+        .0;
     }
 
     fn change_settings(&mut self, agent: bool, housekeeping: bool) {
         let settings = Settings::new(agent, housekeeping, Grace::TenSeconds)
             .with_model(self.db.settings().model().clone());
-        self.db = kuvert_core::command::change(self.db.clone(), &Change::Settings(settings));
+        self.db = kuvert_core::command::change(&self.db, &Change::Settings(settings))
+            .into_parts()
+            .0;
     }
 
     fn change_model(&mut self, model: &str) {
@@ -491,7 +495,9 @@ impl World {
             .settings()
             .clone()
             .with_model(ModelId::parse(model).unwrap());
-        self.db = kuvert_core::command::change(self.db.clone(), &Change::Settings(settings));
+        self.db = kuvert_core::command::change(&self.db, &Change::Settings(settings))
+            .into_parts()
+            .0;
     }
 
     fn advance_clock(&mut self, secs: u64) {
@@ -630,13 +636,17 @@ fn basis_parts(
 fn answers_content() -> Content {
     let db = DecisionQueue::new(vec![clarify()], Sources::default(), Settings::default());
     let db = kuvert_core::command::change(
-        db,
+        &db,
         &Change::AnswerQuestion(id("hm-db"), 0, QuestionAnswer::Pick(0)),
-    );
+    )
+    .into_parts()
+    .0;
     let db = kuvert_core::command::change(
-        db,
+        &db,
         &Change::AnswerQuestion(id("hm-db"), 1, QuestionAnswer::Pick(1)),
-    );
+    )
+    .into_parts()
+    .0;
     let item = db.queue()[0].clone();
     match kuvert_core::domain::choose_action::build_content(&item, ActionKind::AnswerAgent) {
         Ok(c) => c,

@@ -123,8 +123,8 @@ impl Question {
 /// 未確認の下書き（UnconfirmedDraft）。まだ確認ダイアログを通っていない返信の文面。空でもよい
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnconfirmedDraft {
-    original: String,
-    text: String,
+    pub(crate) original: String,
+    pub(crate) text: String,
 }
 
 impl UnconfirmedDraft {
@@ -299,14 +299,14 @@ impl SourceRef {
 /// 判断待ちの項目（Item）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
-    id: ItemId,
-    source: Source,
-    received_at: Timestamp,
-    notice: Notice,
-    destructive: Option<DestructiveChange>,
-    body: ItemBody,
-    source_ref: SourceRef,
-    skipped: bool,
+    pub(crate) id: ItemId,
+    pub(crate) source: Source,
+    pub(crate) received_at: Timestamp,
+    pub(crate) notice: Notice,
+    pub(crate) destructive: Option<DestructiveChange>,
+    pub(crate) body: ItemBody,
+    pub(crate) source_ref: SourceRef,
+    pub(crate) skipped: bool,
 }
 
 impl Item {
@@ -512,7 +512,7 @@ impl QuestionAnswer {
 
 /// エージェントへの回答（質問の番号 → 回答）。答えた質問だけ
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentAnswers(Vec<(usize, String)>);
+pub struct AgentAnswers(pub(crate) Vec<(usize, String)>);
 
 impl AgentAnswers {
     pub(crate) fn of(item: &Item) -> AgentAnswers {
@@ -612,12 +612,12 @@ pub struct ProposalNote {
 /// 画面に出す説明。作れるのは「型付きの提案にする」（propose_action::parse_proposal）だけ
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proposal {
-    kind: ActionKind,
-    content: Content,
-    model: ModelId,
-    revision: u32,
-    correction: Correction,
-    note: ProposalNote,
+    pub(crate) kind: ActionKind,
+    pub(crate) content: Content,
+    pub(crate) model: ModelId,
+    pub(crate) revision: u32,
+    pub(crate) correction: Correction,
+    pub(crate) note: ProposalNote,
 }
 
 impl Proposal {
@@ -705,10 +705,10 @@ pub enum ConfirmPolicy {
 /// 設定（Settings）。送る前の確認（区分ごと）、取り消しの猶予、提案を作るモデル
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    confirm_agent: bool,
-    confirm_housekeeping: bool,
-    grace: Grace,
-    model: ModelId,
+    pub(crate) confirm_agent: bool,
+    pub(crate) confirm_housekeeping: bool,
+    pub(crate) grace: Grace,
+    pub(crate) model: ModelId,
 }
 
 impl Default for Settings {
@@ -769,10 +769,10 @@ impl Settings {
 /// 作れるのは「操作を選ぶ」の「確認が要るかを決める」だけ（提案を承認する、も同じ判断を通る）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
-    item: Item,
-    kind: ActionKind,
-    content: Content,
-    basis: Basis,
+    pub(crate) item: Item,
+    pub(crate) kind: ActionKind,
+    pub(crate) content: Content,
+    pub(crate) basis: Basis,
 }
 
 impl Preview {
@@ -846,11 +846,11 @@ pub enum Awaiting {
 /// 作れるのは「猶予を始める」だけ
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingAction {
-    entry_id: EntryId,
-    item: Item,
-    operation: Operation,
-    index: usize,
-    ends_at: Timestamp,
+    pub(crate) entry_id: EntryId,
+    pub(crate) item: Item,
+    pub(crate) operation: Operation,
+    pub(crate) index: usize,
+    pub(crate) ends_at: Timestamp,
 }
 
 impl PendingAction {
@@ -899,9 +899,9 @@ pub enum PendingSlot {
 /// 確定した操作（FinalizedAction）。もう取り消せない
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinalizedAction {
-    entry_id: EntryId,
-    item: Item,
-    operation: Operation,
+    pub(crate) entry_id: EntryId,
+    pub(crate) item: Item,
+    pub(crate) operation: Operation,
 }
 
 impl FinalizedAction {
@@ -939,8 +939,8 @@ impl UndoneAction {
 /// スヌーズ中の項目（SnoozedItem）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnoozedItem {
-    item: Item,
-    until: Timestamp,
+    pub(crate) item: Item,
+    pub(crate) until: Timestamp,
 }
 
 impl SnoozedItem {
@@ -981,17 +981,17 @@ pub enum Reflection {
 /// 監査ログの記録（AuditEntry）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
-    id: EntryId,
-    item_id: ItemId,
-    source: Source,
-    source_ref: SourceRef,
-    operation: Operation,
-    state: EntryState,
-    confirmation: Confirmation,
-    basis: Basis,
-    reflection: Reflection,
-    at: Timestamp,
-    ends_at: Timestamp,
+    pub(crate) id: EntryId,
+    pub(crate) item_id: ItemId,
+    pub(crate) source: Source,
+    pub(crate) source_ref: SourceRef,
+    pub(crate) operation: Operation,
+    pub(crate) state: EntryState,
+    pub(crate) confirmation: Confirmation,
+    pub(crate) basis: Basis,
+    pub(crate) reflection: Reflection,
+    pub(crate) at: Timestamp,
+    pub(crate) ends_at: Timestamp,
 }
 
 impl AuditEntry {
@@ -1048,12 +1048,12 @@ pub enum Connection {
 /// ソースごとの接続
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sources {
-    github: Connection,
-    gmail: Connection,
-    slack: Connection,
-    linear: Connection,
-    claude_code: Connection,
-    hermes: Connection,
+    pub(crate) github: Connection,
+    pub(crate) gmail: Connection,
+    pub(crate) slack: Connection,
+    pub(crate) linear: Connection,
+    pub(crate) claude_code: Connection,
+    pub(crate) hermes: Connection,
 }
 
 impl Default for Sources {
@@ -1130,22 +1130,22 @@ pub enum QueueEvent {
 /// 保存される状態（Db）。1つのトランザクションで、まとめて書き込む
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionQueue {
-    queue: Vec<Item>,
-    awaiting: Awaiting,
-    pending: PendingSlot,
-    finalized: Vec<FinalizedAction>,
-    snoozed: Vec<SnoozedItem>,
+    pub(crate) queue: Vec<Item>,
+    pub(crate) awaiting: Awaiting,
+    pub(crate) pending: PendingSlot,
+    pub(crate) finalized: Vec<FinalizedAction>,
+    pub(crate) snoozed: Vec<SnoozedItem>,
     /// 解消済み: Hermes 側で解消された待ちで、キュー・スヌーズ中から外した項目
-    dismissed: Vec<ItemId>,
+    pub(crate) dismissed: Vec<ItemId>,
     /// Hermes 側で解消された待ち（この項目には返事を送らない）
-    resolved_waits: BTreeSet<ItemId>,
+    pub(crate) resolved_waits: BTreeSet<ItemId>,
     /// 項目ごとの AI の提案（ないキーは「まだない」）
-    proposals: BTreeMap<ItemId, ProposalState>,
+    pub(crate) proposals: BTreeMap<ItemId, ProposalState>,
     /// Linear の読み取りのカーソル（なし = まだ読んでいない）
-    linear_cursor: Option<LinearCursor>,
-    log: Vec<AuditEntry>,
-    sources: Sources,
-    settings: Settings,
+    pub(crate) linear_cursor: Option<LinearCursor>,
+    pub(crate) log: Vec<AuditEntry>,
+    pub(crate) sources: Sources,
+    pub(crate) settings: Settings,
 }
 
 impl DecisionQueue {
