@@ -28,11 +28,21 @@ fn short(session_id: &str) -> String {
     s.chars().take(8).collect()
 }
 
-fn notice(title: String, reason: &str, session_id: &str, cwd: Option<&str>) -> Notice {
+/// B4: the item headings.
+const TITLE_APPROVAL: &str = "Hermes が実行の許可を求めています";
+const TITLE_DONE: &str = "Hermes の作業が終わりました";
+const TITLE_STOPPED: &str = "Hermes が止まりました";
+
+fn title_questions(n: usize) -> String {
+    format!("Hermes が質問しています（{n} 件）")
+}
+
+/// `why` is the wait's own text (untrusted, shown as is), under the heading.
+fn notice(title: String, why: String, reason: &str, session_id: &str, cwd: Option<&str>) -> Notice {
     Notice {
         title,
         reason: reason.to_owned(),
-        why: String::new(),
+        why,
         who: "Hermes".to_owned(),
         crumbs: cwd.map(|c| vec![c.to_owned()]).unwrap_or_default(),
         reference: short(session_id),
@@ -68,7 +78,7 @@ pub fn wait_of(
     now: Timestamp,
     cwd: Option<&str>,
 ) -> Option<HermesWait> {
-    let (item_id, wait_ref, wait, title, reason) = match prompt {
+    let (item_id, wait_ref, wait, why, reason, title) = match prompt {
         Prompt::Approval {
             prompt_id,
             execution_generation,
@@ -91,6 +101,7 @@ pub fn wait_of(
                 description.clone()
             },
             "承認待ち",
+            TITLE_APPROVAL.to_owned(),
         ),
         Prompt::ClarifyBatch {
             request_id,
@@ -112,6 +123,7 @@ pub fn wait_of(
                 .map(|q| q.question.clone())
                 .unwrap_or_default(),
             "質問",
+            title_questions(questions.len()),
         ),
         Prompt::Clarify {
             prompt_id,
@@ -129,6 +141,7 @@ pub fn wait_of(
             },
             text.clone(),
             "質問",
+            title_questions(1),
         ),
         Prompt::AnswerInTerminal { .. } => return None,
     };
@@ -138,7 +151,7 @@ pub fn wait_of(
         wait_ref,
         wait,
         received_at: now,
-        notice: notice(title, reason, session_id, cwd),
+        notice: notice(title, why, reason, session_id, cwd),
     })
 }
 
@@ -149,13 +162,17 @@ fn turn_wait(
     now: Timestamp,
     cwd: Option<&str>,
 ) -> Option<HermesWait> {
-    let (title, reason) = match &kind {
-        HermesWaitKind::StoppedWait { error } => (error.for_display().to_owned(), "停止"),
-        HermesWaitKind::TurnEndedWait { report } => {
-            (report.for_display().chars().take(80).collect(), "完了報告")
+    let (title, why, reason) = match &kind {
+        HermesWaitKind::StoppedWait { error } => {
+            (TITLE_STOPPED, error.for_display().to_owned(), "停止")
         }
+        HermesWaitKind::TurnEndedWait { report } => (
+            TITLE_DONE,
+            report.for_display().chars().take(120).collect(),
+            "完了報告",
+        ),
         HermesWaitKind::ApprovalWait { .. } | HermesWaitKind::ClarifyWait { .. } => {
-            (String::new(), "")
+            (TITLE_APPROVAL, String::new(), "")
         }
     };
     Some(HermesWait {
@@ -166,7 +183,7 @@ fn turn_wait(
         },
         wait: kind,
         received_at: now,
-        notice: notice(title, reason, session_id, cwd),
+        notice: notice(title.to_owned(), why, reason, session_id, cwd),
     })
 }
 
@@ -269,7 +286,13 @@ pub async fn version(command: &HermesCommand) -> Result<String, String> {
         .output()
         .await
         .map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    // The first line names the version; the rest is install details.
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned())
 }
 
 /// The gateway connection, opened when needed and dropped on a transport error.
@@ -378,10 +401,26 @@ fn status(v: &Value) -> &str {
     v.get("status").and_then(Value::as_str).unwrap_or_default()
 }
 
+/// A reply is sent as one more viewer of the session: resume → answer → detach (the terminal
+/// that started the session stays attached).
 async fn send_on(g: &Gateway, request: &ReplyRequest) -> Result<HermesAnswer, GatewayError> {
     let SourceRef::Hermes { session_id, wait } = request.source_ref() else {
         return Ok(HermesAnswer::HermesAlreadyResolved);
     };
+    let snapshot = g.resume(session_id).await?;
+    let result = answer_in(g, session_id, wait, request).await;
+    let _ = g
+        .detach(&snapshot.session_id, &snapshot.subscription_id)
+        .await;
+    result
+}
+
+async fn answer_in(
+    g: &Gateway,
+    session_id: &str,
+    wait: &HermesWaitRef,
+    request: &ReplyRequest,
+) -> Result<HermesAnswer, GatewayError> {
     match (request.reply(), wait) {
         (
             HermesReply::ApprovalReply(choice),
