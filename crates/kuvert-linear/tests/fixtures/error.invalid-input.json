@@ -1,0 +1,10 @@
+{
+  "errors": [
+    {
+      "message": "Argument Validation Error",
+      "path": ["notifications"],
+      "extensions": { "code": "INVALID_INPUT", "userError": true, "userPresentableMessage": "first must not be greater than 250." }
+    }
+  ],
+  "data": null
+}
