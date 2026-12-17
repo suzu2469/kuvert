@@ -6,6 +6,15 @@ mod metrics;
 mod model;
 pub mod time;
 
+// The agreed sstack domain (docs/workflows). The `State`/`Command` API below
+// is the pre-spec version; the app moves to `session` and it is removed next.
+pub mod calendar;
+pub mod display;
+pub mod domain;
+pub mod sample;
+pub mod session;
+pub mod store;
+
 pub use metrics::{Metrics, SourceShare};
 pub use model::*;
 
