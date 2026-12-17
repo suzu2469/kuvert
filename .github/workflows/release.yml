@@ -2,11 +2,17 @@ name: Release
 
 # A pushed v* tag builds the macOS .dmg and the Windows setup .exe and
 # attaches both (plus SHA256SUMS.txt) to that tag's release, creating the
-# release if needed. Run it by hand with a tag that does not exist yet and
-# it only builds and uploads the installers as artifacts (dry run).
+# release if needed. Run it by hand with a tag that does not exist yet, or
+# open a pull request that touches packaging, and it only builds and
+# uploads the installers as artifacts (dry run).
 on:
   push:
     tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - scripts/package-*
   workflow_dispatch:
     inputs:
       tag:
@@ -18,7 +24,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}-${{ inputs.tag }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,7 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=$INPUT_TAG; fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=${INPUT_TAG:-dryrun-${GITHUB_SHA::7}}; fi
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
             publish=true; ref=refs/tags/$tag
           else
