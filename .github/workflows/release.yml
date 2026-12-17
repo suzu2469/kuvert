@@ -2,17 +2,11 @@ name: Release
 
 # A pushed v* tag builds the macOS .dmg and the Windows setup .exe and
 # attaches both (plus SHA256SUMS.txt) to that tag's release, creating the
-# release if needed. Run it by hand with a tag that does not exist yet, or
-# open a pull request that touches packaging, and it only builds and
-# uploads the installers as artifacts (dry run).
+# release if needed. Run it by hand with a tag that does not exist yet and
+# it only builds and uploads the installers as artifacts (dry run).
 on:
   push:
     tags: ['v*']
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - packaging/**
-      - scripts/package-*
   workflow_dispatch:
     inputs:
       tag:
@@ -24,7 +18,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}-${{ inputs.tag }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,12 +67,17 @@ jobs:
   macos:
     needs: meta
     runs-on: macos-latest
+    # gpui-pre-macos (every 0.3.x) calls Option::map_or_default, stable
+    # only since Rust 1.98. Windows and local builds stay on
+    # rust-toolchain.toml (1.95.0); macOS overrides it here.
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.0
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.meta.outputs.ref }}
-      - name: Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install
+      - name: Rust toolchain (1.98.0, see env)
+        run: rustup toolchain install 1.98.0 --profile minimal -c clippy -c rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: kuvert.app and .dmg
         run: scripts/package-macos.sh "${{ needs.meta.outputs.tag }}"

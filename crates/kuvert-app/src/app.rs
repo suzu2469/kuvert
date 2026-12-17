@@ -23,6 +23,7 @@ pub struct Kuvert {
     pub(crate) dark: bool,
     ticker: Option<Task<()>>,
     exit_after: Option<Duration>,
+    script: Vec<Keystroke>,
     _subs: Vec<Subscription>,
 }
 
@@ -58,6 +59,9 @@ impl Kuvert {
             .ok()
             .and_then(|v| v.parse().ok())
             .map(Duration::from_millis);
+        let script = std::env::var("KUVERT_SCRIPT")
+            .map(|v| v.split_whitespace().map(parse_key).collect())
+            .unwrap_or_default();
         Kuvert {
             core,
             started: Instant::now(),
@@ -69,6 +73,7 @@ impl Kuvert {
             dark,
             ticker: None,
             exit_after,
+            script,
             _subs: subs,
         }
     }
@@ -415,6 +420,25 @@ impl Kuvert {
     }
 }
 
+/// `ctrl-enter`, `j`, `escape` → a keystroke as the platform reports it.
+fn parse_key(spec: &str) -> Keystroke {
+    let mut parts: Vec<&str> = spec.split('-').collect();
+    let key = parts.pop().unwrap_or_default().to_string();
+    let modifiers = Modifiers {
+        control: parts.contains(&"ctrl"),
+        alt: parts.contains(&"alt"),
+        shift: parts.contains(&"shift"),
+        platform: parts.contains(&"cmd"),
+        function: false,
+    };
+    let key_char = (key.chars().count() == 1).then(|| key.clone());
+    Keystroke {
+        key,
+        key_char,
+        modifiers,
+    }
+}
+
 impl Render for Kuvert {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(after) = self.exit_after.take() {
@@ -422,6 +446,22 @@ impl Render for Kuvert {
             cx.spawn(async move |_, cx: &mut AsyncApp| {
                 cx.background_executor().timer(after).await;
                 cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+        if !self.script.is_empty() {
+            // Screenshot runs: play keys through the same handler as the keyboard.
+            let keys = std::mem::take(&mut self.script);
+            cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                for ks in keys {
+                    let _ = this.update_in(cx, |this, window, cx| this.on_key(&ks, window, cx));
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                }
             })
             .detach();
         }

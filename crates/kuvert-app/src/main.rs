@@ -2,7 +2,8 @@
 //! sample; sends nothing anywhere.
 //!
 //! `KUVERT_EXIT_AFTER_MS=<n>` quits cleanly n ms after the window first
-//! draws (CI smoke runs).
+//! draws (CI smoke runs). `KUVERT_SCRIPT="j enter a"` plays those keys
+//! through the keyboard handler after launch (screenshot runs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
