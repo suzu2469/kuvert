@@ -1,0 +1,5 @@
+[toolchain]
+# gpui-kit 0.9.1 (gpui-pre 0.3) uses slice::as_array, stable since Rust 1.95.
+channel = "1.95.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

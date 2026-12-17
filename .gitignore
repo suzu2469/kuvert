@@ -1,3 +1,8 @@
 # 実データと、それを取得・分析するスクリプトはローカルだけに置く
 data/
 research/
+
+# Rust build output and packaged installers
+target/
+dist/
+out/
