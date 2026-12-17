@@ -34,7 +34,7 @@ pub fn source_text(source: Source) -> SourceText {
 pub fn confirm_category_label(category: ConfirmCategory) -> &'static str {
     match category {
         ConfirmCategory::Agent => "エージェントへの回答",
-        ConfirmCategory::Housekeeping => "完了・アーカイブ・スヌーズ",
+        ConfirmCategory::Housekeeping => "片付け",
     }
 }
 

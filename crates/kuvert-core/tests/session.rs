@@ -281,10 +281,7 @@ fn reply_and_meeting_actions_always_ask_and_settings_have_no_rows_for_them() {
         .iter()
         .map(|c| confirm_category_label(*c))
         .collect();
-    assert_eq!(
-        labels,
-        ["エージェントへの回答", "完了・アーカイブ・スヌーズ"]
-    );
+    assert_eq!(labels, ["エージェントへの回答", "片付け"]);
     for (item, kind) in [
         ("gm-meeting", ActionKind::SendReply),
         ("sl-release", ActionKind::React),
