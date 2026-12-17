@@ -6,8 +6,8 @@ No real API is called. Both bind to 127.0.0.1 and log every request as JSONL.
 Fake Claude (`POST /v1/messages`, `GET /v1/models`) answers kuvert's proposal request from the
 offered actions in its JSON schema: allow for an approval, the last choice of every question for a
 clarify, mark_done (with a comment draft and a state) for a Linear item, otherwise the first
-action. An item whose text contains `[fail]` gets HTTP 500 (kuvert shows 作れなかった); a
-correction containing `[fail]` too.
+action. The issue LUM-44, and any request containing `[fail]` (a correction, say), gets HTTP 500
+(kuvert shows 作れなかった).
 
 Fake Linear (`POST /graphql`) serves the notifications in a JSON file (the GraphQL node shape),
 filtered by the `updatedAt > …` cursor, and records whether any request was not a query.
@@ -43,7 +43,7 @@ def proposal_for(body: dict) -> dict | None:
     """kuvert's request → the JSON text Claude would put in its reply (None = fail)."""
     text = "".join(m.get("content", "") if isinstance(m.get("content"), str) else ""
                    for m in body.get("messages", []))
-    if "[fail]" in text:
+    if "[fail]" in text or "LUM-44" in text:
         return None
     schema = body.get("output_config", {}).get("format", {}).get("schema", {})
     offered = schema.get("properties", {}).get("action", {}).get("enum", [])

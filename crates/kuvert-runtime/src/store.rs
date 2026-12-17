@@ -47,6 +47,8 @@ pub struct OutboxRow {
 pub enum Committed {
     /// 保存した。出したイベント
     Saved(Vec<QueueEvent>),
+    /// 成功したが、状態もイベントも変わらない（書かない。時計の確定・起こすが空振りしたとき）
+    Unchanged,
     /// ワークフローが失敗した（何も保存していない）
     Rejected(WorkflowError),
     /// この delivery_id は処理済み（何も保存していない）
@@ -176,6 +178,9 @@ impl Store {
         match execute(&db, command, now) {
             Err(e) => Ok(Committed::Rejected(e)),
             Ok(saved) => {
+                if saved.events().is_empty() && saved.db() == &db {
+                    return Ok(Committed::Unchanged);
+                }
                 let events = saved.events().to_vec();
                 if self.save(saved, delivery.map(|id| (id, now)))? {
                     Ok(Committed::Saved(events))

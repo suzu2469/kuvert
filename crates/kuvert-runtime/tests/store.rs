@@ -159,3 +159,17 @@ fn a_newer_schema_is_refused() {
 fn rusqlite_conn(path: &std::path::Path) -> rusqlite::Connection {
     rusqlite::Connection::open(path).unwrap()
 }
+
+#[test]
+fn a_workflow_that_changes_nothing_writes_nothing() {
+    let mut store = Store::in_memory().unwrap();
+    store.seed(&sample_db()).unwrap();
+    // Nothing is snoozed: waking succeeds and changes nothing (the clock's tick, every second).
+    assert_eq!(
+        store
+            .commit(&Command::Wake, Timestamp::from_secs(1), None)
+            .unwrap(),
+        Committed::Unchanged
+    );
+    assert!(store.pending_events().unwrap().is_empty());
+}

@@ -4,9 +4,9 @@
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kuvert_core::display::{button_text, verb};
+use kuvert_core::display::button_text;
 use kuvert_core::domain::queue::{
-    ActionKind, Content, Item, LinearTodo, Operation, ProposalState, Source, proposal_of,
+    ActionKind, Connection, Content, Item, LinearTodo, ProposalState, Source, proposal_of,
 };
 use kuvert_core::domain::simple_types::ModelId;
 use kuvert_runtime::runtime::{HermesState, LinkState};
@@ -154,10 +154,6 @@ impl Kuvert {
             ),
             ProposalState::Proposed(pr) => {
                 let kind = pr.kind();
-                let op = Operation::Act {
-                    kind,
-                    content: pr.content().clone(),
-                };
                 let lines = content_lines(it, pr.content());
                 let linear = match &pr.note().linear_todo {
                     LinearTodo::LinearSteps { comment, state } if it.source() == Source::Linear => {
@@ -232,7 +228,6 @@ impl Kuvert {
                             Msg::AcceptProposal,
                             cx,
                         ))
-                        .child(meta(&p, verb(&op)))
                         .child(self.key_button(
                             "correct",
                             "直す",
@@ -379,12 +374,32 @@ impl Kuvert {
                     Secret::LinearApiKey => st.linear_key,
                     Secret::HermesWebhookSecret => false,
                 };
+                let reauth = *secret == Secret::LinearApiKey
+                    && matches!(
+                        s.db().sources().get(Source::Linear),
+                        Connection::NeedsReauth(_)
+                    );
                 row(
                     name(label, Some(state)),
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
+                        .children(reauth.then(|| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(TEXT_SM))
+                                .text_color(p.danger)
+                                .child(icon("alert", 14., p.danger))
+                                .child("再認証が必要")
+                        }))
+                        .children(reauth.then(|| {
+                            button("linear-reconnect", &p, Variant::Secondary, false)
+                                .child("再接続")
+                                .on_click(self.on(Msg::Reconnect(Source::Linear), cx))
+                        }))
                         .child(div().w(px(260.)).child(Input::new(input)))
                         .child(
                             button(
@@ -498,6 +513,6 @@ impl Kuvert {
             }
         }
         let _ = MONO;
-        vec![("API キー", keys), ("提案", model), ("Hermes", hermes)]
+        vec![("Hermes", hermes), ("API キー", keys), ("提案", model)]
     }
 }

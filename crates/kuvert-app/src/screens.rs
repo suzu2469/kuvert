@@ -113,6 +113,8 @@ impl Kuvert {
 
     pub(crate) fn sidebar(&self, cx: &Context<Self>) -> Div {
         let p = self.pal();
+        // Live: only the sources kuvert reads now (Hermes, Linear).
+        let sample = self.core.read(cx).sample_now().is_some();
         let s = self.core.read(cx);
         let nav = |id: &'static str,
                    ic: &'static str,
@@ -206,19 +208,24 @@ impl Kuvert {
                             .text_color(p.muted)
                             .child("ソース"),
                     )
-                    .children(Source::ALL.map(|src| {
-                        let text = source_text(src);
-                        let on = view == View::Queue && filter == Some(src);
-                        nav(
-                            text.icon,
-                            text.icon,
-                            text.name,
-                            on,
-                            Some(s.count(Some(src))),
-                            broken.contains(&src),
-                        )
-                        .on_click(self.on(Msg::SetFilter(Some(src)), cx))
-                    })),
+                    .children(
+                        Source::ALL
+                            .into_iter()
+                            .filter(|&src| sample || matches!(src, Source::Hermes | Source::Linear))
+                            .map(|src| {
+                                let text = source_text(src);
+                                let on = view == View::Queue && filter == Some(src);
+                                nav(
+                                    text.icon,
+                                    text.icon,
+                                    text.name,
+                                    on,
+                                    Some(s.count(Some(src))),
+                                    broken.contains(&src),
+                                )
+                                .on_click(self.on(Msg::SetFilter(Some(src)), cx))
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -228,7 +235,7 @@ impl Kuvert {
                     .gap(px(4.))
                     .pl(px(8.))
                     .pr(px(4.))
-                    .child(badge(&p, "サンプル"))
+                    .when(sample, |d| d.child(badge(&p, "サンプル")))
                     .child(div().flex_1())
                     .child(
                         icon_button("theme", &p, if self.dark { "sun" } else { "moon" }).on_click(
@@ -749,7 +756,9 @@ impl Kuvert {
                 ));
             }
             ItemBody::Issue { body, .. } | ItemBody::MergeReady { body } => {
-                out.push(block("本文", quote(body.for_display())))
+                if !body.for_display().trim().is_empty() {
+                    out.push(block("本文", quote(body.for_display())))
+                }
             }
             ItemBody::Ci {
                 checks,
@@ -1478,7 +1487,7 @@ impl Kuvert {
                 .flex()
                 .flex_col()
                 .gap(px(32.))
-                .child(group("接続", conn))
+                .when(!live, |d| d.child(group("接続", conn)))
                 .children(
                     self.settings_live(s, cx)
                         .into_iter()

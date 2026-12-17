@@ -196,9 +196,19 @@ impl Runtime {
             store.seed(db)?;
         }
         let db = store.load()?;
+        let port = store
+            .meta(META_HERMES_PORT)?
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(DEFAULT_WEBHOOK_PORT);
         let status = Status {
             sample: config.sample,
             models: vec![kuvert_claude::DEFAULT_MODEL.to_owned()],
+            hermes_enabled: store.meta(META_HERMES_ON)?.as_deref() == Some("true"),
+            hermes_command: store
+                .meta(META_HERMES_COMMAND)?
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "hermes".to_owned()),
+            webhook_url: format!("http://127.0.0.1:{port}{PATH}"),
             data_file,
             ..Status::default()
         };
@@ -331,7 +341,7 @@ impl Engine for Runtime {
                 Ok(events)
             }
             Ok(Committed::Rejected(e)) => Err(e),
-            Ok(Committed::Duplicate) => Ok(Vec::new()),
+            Ok(Committed::Duplicate | Committed::Unchanged) => Ok(Vec::new()),
             Err(e) => {
                 eprintln!("kuvert: store: {e}");
                 Ok(Vec::new())

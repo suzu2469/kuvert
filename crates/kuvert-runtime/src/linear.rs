@@ -84,7 +84,10 @@ pub fn to_notification(n: &Notification) -> Option<LinearNotification> {
         notice: Notice {
             title,
             reason: reason(kind).to_owned(),
-            why: String::new(),
+            why: match &n.actor {
+                Some(a) if !reason(kind).is_empty() => format!("{} · {a}", reason(kind)),
+                Some(_) | None => reason(kind).to_owned(),
+            },
             who: n.actor.clone().unwrap_or_default(),
             crumbs: Vec::new(),
             reference,

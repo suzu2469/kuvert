@@ -56,7 +56,7 @@
     "externalUserActor": null,
     "issue": {
       "identifier": "LUM-44",
-      "title": "Release notes for 2.3 [fail]",
+      "title": "Release notes for 2.3",
       "url": "https://linear.app/example-org/issue/LUM-44/release-notes",
       "state": { "name": "Todo", "type": "unstarted" }
     },
