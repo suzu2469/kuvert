@@ -1,0 +1,19 @@
+[package]
+name = "kuvert-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "kuvert desktop app (GPUI)"
+
+[[bin]]
+name = "kuvert"
+path = "src/main.rs"
+
+[dependencies]
+kuvert-core = { path = "../kuvert-core" }
+gpui-kit = "0.9.1"
+
+[lints.clippy]
+# GPUI view code builds long element trees.
+too_many_arguments = "allow"
+type_complexity = "allow"
