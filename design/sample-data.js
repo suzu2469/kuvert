@@ -150,7 +150,7 @@ window.KUVERT_SAMPLE = (function () {
     { id: "slack", via: "Socket Mode", state: "ok", writeBack: true },
     { id: "linear", via: "ポーリング · 60 秒", state: "auth", writeBack: false, since: "2026-12-15T14:52:00+09:00", error: "認証の期限切れ" },
     { id: "claude", via: "フック · ローカル HTTP", state: "ok", writeBack: false },
-    { id: "hermes", via: "ローカル API", state: "ok", writeBack: false }
+    { id: "hermes", via: "Webhook · ゲートウェイ", state: "ok", writeBack: false }
   ];
 
   return { now: now, items: items, log: log, daily: daily, sources: sources, baselineInboxZeroMin: 52 };

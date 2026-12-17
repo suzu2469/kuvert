@@ -9,6 +9,7 @@
 
 mod app;
 mod icons;
+mod live;
 mod overlay;
 mod screens;
 mod theme;

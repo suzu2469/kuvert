@@ -13,15 +13,65 @@ use kuvert_core::domain::answer_confirmation::ConfirmationAnswer;
 use kuvert_core::domain::queue::{
     Awaiting, ConfirmCategory, ItemBody, Question, QuestionAnswer, SnoozeOption, Source,
 };
-use kuvert_core::domain::reconnect_source::ReauthResult;
-use kuvert_core::domain::simple_types::{Grace, ItemId, Timestamp};
-use kuvert_core::domain::visible_items::Sort;
-use kuvert_core::engine::MemoryEngine;
-use kuvert_core::sample::SampleData;
-use kuvert_core::session::{Menu, Mode, Session, View};
+use std::sync::Arc;
 
-/// The screen state over the store the app runs on.
-pub(crate) type Core = Session<MemoryEngine>;
+use kuvert_core::domain::queue::{
+    Content, DecisionQueue, LinearTodo, ProposalState, Reflection, Settings, proposal_of,
+};
+use kuvert_core::domain::reconnect_source::ReauthResult;
+use kuvert_core::domain::simple_types::{EntryId, Grace, ItemId, ModelId, Timestamp};
+use kuvert_core::domain::visible_items::Sort;
+use kuvert_core::sample::SampleData;
+use kuvert_core::session::{Catalog, Menu, Mode, Session, View};
+use kuvert_runtime::config::Config;
+use kuvert_runtime::runtime::{Runtime, Status};
+use kuvert_runtime::secrets::{KeyringSecrets, MemorySecrets};
+use kuvert_secrets::{Keyring, Secret};
+
+/// The screen state over the runtime (SQLite, or memory for the sample).
+pub(crate) type Core = Session<Runtime>;
+
+/// How each live source is reached (the settings' connection rows).
+fn live_catalog() -> Catalog {
+    Catalog {
+        via: vec![
+            (Source::Hermes, "Webhook · ゲートウェイ".to_string()),
+            (Source::Linear, "ポーリング · 60 秒".to_string()),
+        ],
+        ..Catalog::default()
+    }
+}
+
+/// The app's data: the SQLite file and the credential store, or with `KUVERT_SAMPLE=1` the
+/// fictional sample in memory with no network.
+fn open_core() -> Core {
+    let config = Config::from_env();
+    if config.sample
+        && let Ok(sample) = SampleData::bundled()
+    {
+        let catalog = Catalog::of_sample(&sample);
+        let db = DecisionQueue::new(sample.items, sample.sources, Settings::default());
+        if let Ok(rt) = Runtime::start(config.clone(), Arc::new(MemorySecrets::default()), Some(db))
+        {
+            return Session::new(rt, catalog);
+        }
+    }
+    let secrets = KeyringSecrets(Keyring::new(config.secret_service.clone()));
+    match Runtime::start(config.clone(), Arc::new(secrets), None) {
+        Ok(rt) => Session::new(rt, live_catalog()),
+        Err(e) => {
+            // The data file cannot be opened: run on an empty queue in memory.
+            eprintln!("kuvert: {e}");
+            let memory = Config {
+                sample: true,
+                ..config
+            };
+            let rt = Runtime::start(memory, Arc::new(MemorySecrets::default()), None)
+                .unwrap_or_else(|e| panic!("kuvert: no store at all: {e}"));
+            Session::new(rt, live_catalog())
+        }
+    }
+}
 
 use crate::theme::{self, Pal};
 
@@ -52,10 +102,38 @@ pub(crate) enum Msg {
     SetTone(Tone),
     EditDraft(String),
     Answer(usize, QuestionAnswer),
+    /// The proposal as is (AcceptProposal).
+    AcceptProposal,
+    /// 作れなかった → もう一度.
+    RetryProposal,
+    /// Open the correction field (直す).
+    StartCorrection,
+    /// Send the correction (RemakeProposal).
+    SubmitCorrection,
+    CancelCorrection,
+    /// 後回し (SkipItem).
+    Skip,
+    /// 写して Linear で開く: copy Linear でやること, open the issue. The queue is unchanged.
+    CopyToLinear,
+    /// 送れなかった → 再試行.
+    RetryReply(EntryId),
+    SetModel(ModelId),
+    SaveKey(Secret),
+    DeleteKey(Secret),
+    SetHermes(bool),
+    SaveHermesCommand,
+    Copy(String),
 }
 
 pub struct Kuvert {
     pub(crate) core: Entity<Core>,
+    /// The runtime's status (keys, models, Hermes, Linear), refreshed with the clock.
+    pub(crate) status: Status,
+    /// The item whose correction field is open.
+    pub(crate) correcting: Option<ItemId>,
+    pub(crate) correction: Entity<TextareaState>,
+    pub(crate) key_inputs: Vec<(Secret, Entity<InputState>)>,
+    pub(crate) hermes_command: Entity<InputState>,
     started: Instant,
     pub(crate) focus: FocusHandle,
     pub(crate) search: Entity<InputState>,
@@ -76,8 +154,21 @@ impl Kuvert {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         theme::apply(dark, cx);
-        let sample = SampleData::bundled().expect("bundled sample.json parses");
-        let core = cx.new(|_| Session::sample(sample));
+        let core = cx.new(|_| open_core());
+        let status = core.read(cx).engine().status();
+        let correction = cx.new(|cx| TextareaState::new(window, cx).rows(2));
+        let key_inputs = [Secret::AnthropicApiKey, Secret::LinearApiKey]
+            .into_iter()
+            .map(|k| {
+                let e = cx.new(|cx| InputState::new(window, cx).masked(true));
+                (k, e)
+            })
+            .collect();
+        let hermes_command = cx.new(|cx| {
+            let mut st = InputState::new(window, cx);
+            st.set_value(status.hermes_command.clone(), window, cx);
+            st
+        });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("絞り込む"));
         let mut subs = vec![cx.subscribe_in(
             &search,
@@ -107,6 +198,11 @@ impl Kuvert {
             .unwrap_or_default();
         Kuvert {
             core,
+            status,
+            correcting: None,
+            correction,
+            key_inputs,
+            hermes_command,
             started: Instant::now(),
             focus: cx.focus_handle(),
             search,
@@ -135,6 +231,10 @@ impl Kuvert {
     }
 
     pub(crate) fn send(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
+        if self.send_outside(&msg, window, cx) {
+            cx.notify();
+            return;
+        }
         let now = self.now(cx);
         let refocus = matches!(
             msg,
@@ -164,7 +264,7 @@ impl Kuvert {
                     let _ = s.choose_action(kind, &now);
                 }
                 Msg::Press(Button::Snooze) => s.open_snooze_menu(),
-                // Opening the source page is outside the queue (as the mock).
+                // Opening the source page is outside the queue: send_outside.
                 Msg::Press(Button::Open) => {}
                 Msg::Confirm(answer) => {
                     let _ = s.answer_confirmation(answer, &now);
@@ -178,8 +278,32 @@ impl Kuvert {
                     let _ = s.undo(&now);
                 }
                 Msg::Reconnect(source) => {
-                    let _ = s.reconnect(source, ReauthResult::ReauthSucceeded, &now);
+                    if s.sample_now().is_some() {
+                        // The sample has nothing to check a key against.
+                        let _ = s.reconnect(source, ReauthResult::ReauthSucceeded, &now);
+                    } else {
+                        s.request_reconnect(source);
+                    }
                 }
+                Msg::AcceptProposal => {
+                    let _ = s.accept_proposal(&now);
+                }
+                Msg::RetryProposal => s.retry_proposal(),
+                Msg::Skip => {
+                    let _ = s.skip(&now);
+                }
+                Msg::RetryReply(entry) => s.retry_reply(entry),
+                Msg::SetModel(model) => s.set_model(model),
+                // Handled by send_outside.
+                Msg::StartCorrection
+                | Msg::SubmitCorrection
+                | Msg::CancelCorrection
+                | Msg::CopyToLinear
+                | Msg::SaveKey(_)
+                | Msg::DeleteKey(_)
+                | Msg::SetHermes(_)
+                | Msg::SaveHermesCommand
+                | Msg::Copy(_) => {}
                 Msg::SetConfirm(cat, on) => s.set_confirm(cat, on),
                 Msg::SetGrace(g) => s.set_grace(g),
                 Msg::SetWriteBack(on) => s.set_write_back(on),
@@ -194,6 +318,137 @@ impl Kuvert {
         cx.notify();
     }
 
+    /// Messages that leave the queue alone: the clipboard, the browser, the correction field,
+    /// keys and Hermes settings (the runtime). True when handled here.
+    fn send_outside(&mut self, msg: &Msg, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match msg {
+            Msg::Press(Button::Open) => {
+                if let Some(url) = self
+                    .core
+                    .read(cx)
+                    .current()
+                    .and_then(|i| i.notice().url.clone())
+                {
+                    cx.open_url(&url);
+                }
+            }
+            Msg::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text.clone())),
+            Msg::CopyToLinear => {
+                let s = self.core.read(cx);
+                let Some(it) = s.current() else { return true };
+                let todo = match proposal_of(s.db(), it.id()) {
+                    ProposalState::Proposed(p) => p.note().linear_todo.clone(),
+                    ProposalState::NoProposal | ProposalState::ProposalFailed(_) => {
+                        LinearTodo::NoLinearTodo
+                    }
+                };
+                let url = it.notice().url.clone();
+                if let LinearTodo::LinearSteps { comment, state } = todo {
+                    let mut text = comment.for_display().to_string();
+                    if !state.for_display().is_empty() {
+                        text = format!("{text}\n\n状態: {}", state.for_display());
+                    }
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                if let Some(url) = url {
+                    cx.open_url(&url);
+                }
+            }
+            Msg::StartCorrection => {
+                let id = self.core.read(cx).current().map(|i| i.id().clone());
+                if id.is_some() {
+                    self.correcting = id;
+                    self.correction.update(cx, |st, cx| {
+                        st.set_value("", window, cx);
+                        st.focus(window, cx);
+                    });
+                }
+            }
+            Msg::CancelCorrection => {
+                self.correcting = None;
+                self.focus.focus(window, cx);
+            }
+            Msg::SubmitCorrection => {
+                let text = self.correction.read(cx).value().to_string();
+                if text.trim().is_empty() {
+                    return true;
+                }
+                self.core.update(cx, |s, _| s.remake_proposal(text));
+                self.correcting = None;
+                self.focus.focus(window, cx);
+            }
+            Msg::SaveKey(secret) => {
+                let Some((_, input)) = self.key_inputs.iter().find(|(k, _)| k == secret) else {
+                    return true;
+                };
+                let value = input.read(cx).unmask_value().to_string();
+                if value.trim().is_empty() {
+                    return true;
+                }
+                let _ = self
+                    .core
+                    .read(cx)
+                    .engine()
+                    .set_secret(*secret, Some(&value));
+                input.update(cx, |st, cx| st.set_value("", window, cx));
+            }
+            Msg::DeleteKey(secret) => {
+                let _ = self.core.read(cx).engine().set_secret(*secret, None);
+            }
+            Msg::SetHermes(on) => {
+                let command = self.hermes_command.read(cx).value().to_string();
+                self.core.read(cx).engine().set_hermes(*on, &command);
+            }
+            Msg::SaveHermesCommand => {
+                let command = self.hermes_command.read(cx).value().to_string();
+                let on = self.status.hermes_enabled;
+                self.core.read(cx).engine().set_hermes(on, &command);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The failed Hermes replies, newest first (送れなかった).
+    pub(crate) fn failed_replies(&self, cx: &App) -> Vec<EntryId> {
+        let s = self.core.read(cx);
+        s.db()
+            .log()
+            .iter()
+            .rev()
+            .filter(|e| e.reflection() == Reflection::SendFailed)
+            .map(|e| e.id())
+            .collect()
+    }
+
+    /// The proposal of the open item, if any (for the keys).
+    fn proposal_state(&self, cx: &App) -> Option<ProposalState> {
+        let s = self.core.read(cx);
+        let it = s.current()?;
+        Some(proposal_of(s.db(), it.id()).clone())
+    }
+
+    /// The draft text to start an editor with: the proposal's text while the draft is untouched.
+    pub(crate) fn initial_draft(
+        &self,
+        id: &ItemId,
+        draft: &str,
+        original: &str,
+        cx: &App,
+    ) -> String {
+        if draft != original {
+            return draft.to_string();
+        }
+        match proposal_of(self.core.read(cx).db(), id) {
+            ProposalState::Proposed(p) => match p.content() {
+                Content::ReplyBody(t) => t.as_str().to_string(),
+                Content::Instruction(t) => t.as_str().to_string(),
+                Content::NoContent | Content::AgentAnswers(_) => draft.to_string(),
+            },
+            ProposalState::NoProposal | ProposalState::ProposalFailed(_) => draft.to_string(),
+        }
+    }
+
     /// The app's clock: finalizes an expired undo window and wakes snoozed
     /// items (FinalizePendingAction, WakeSnoozedItems), and redraws the toast
     /// countdown.
@@ -206,8 +461,15 @@ impl Kuvert {
                 let alive = this
                     .update(cx, |this, cx| {
                         let now = this.now(cx);
-                        let changed = this.core.update(cx, |s, _| s.tick(&now));
-                        if changed || this.core.read(cx).pending().is_some() {
+                        let changed = this.core.update(cx, |s, _| {
+                            let ticked = s.tick(&now);
+                            let synced = s.sync();
+                            ticked || synced
+                        });
+                        let status = this.core.read(cx).engine().status();
+                        let status_changed = status != this.status;
+                        this.status = status;
+                        if changed || status_changed || this.core.read(cx).pending().is_some() {
                             cx.notify();
                         }
                     })
@@ -289,6 +551,16 @@ impl Kuvert {
 
     fn typing(&self, window: &Window, cx: &App) -> bool {
         self.search.read(cx).focus_handle(cx).is_focused(window)
+            || self.correction.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .hermes_command
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .key_inputs
+                .iter()
+                .any(|(_, e)| e.read(cx).focus_handle(cx).is_focused(window))
             || self
                 .drafts
                 .values()
@@ -321,7 +593,10 @@ impl Kuvert {
             return;
         };
         let target = match it.body() {
-            ItemBody::Thread { draft, .. } | ItemBody::Mail { draft, .. } => {
+            ItemBody::Thread { draft, .. }
+            | ItemBody::Mail { draft, .. }
+            | ItemBody::TurnEnded { draft, .. }
+            | ItemBody::AgentStopped { draft, .. } => {
                 Some(self.draft_input(it.id(), draft.text(), window, cx))
             }
             ItemBody::Clarify { questions } => questions
@@ -392,6 +667,10 @@ impl Kuvert {
             }
         }
 
+        if key == "enter" && cmd && self.correction.read(cx).focus_handle(cx).is_focused(window) {
+            self.send(Msg::SubmitCorrection, window, cx);
+            return true;
+        }
         if key == "enter" && cmd && view == View::Queue {
             if let Some(it) = &current
                 && let Some(b) = button_for_key(it, 'a')
@@ -404,6 +683,10 @@ impl Kuvert {
         if self.typing(window, cx) {
             let in_search = self.search_focused(window, cx);
             match key {
+                "escape" if self.correction.read(cx).focus_handle(cx).is_focused(window) => {
+                    self.send(Msg::CancelCorrection, window, cx);
+                    true
+                }
                 "escape" => {
                     if in_search && !self.core.read(cx).query().is_empty() {
                         self.clear_search(window, cx);
@@ -457,6 +740,12 @@ impl Kuvert {
                     self.send(Msg::Undo, window, cx);
                     return true;
                 }
+                "t" => {
+                    if let Some(entry) = self.failed_replies(cx).first() {
+                        self.send(Msg::RetryReply(*entry), window, cx);
+                    }
+                    return true;
+                }
                 _ => {}
             }
             if view != View::Queue {
@@ -496,6 +785,41 @@ impl Kuvert {
                     return true;
                 }
                 return false;
+            }
+            match ch.as_str() {
+                "p" => {
+                    match self.proposal_state(cx) {
+                        Some(ProposalState::Proposed(_)) => {
+                            self.send(Msg::AcceptProposal, window, cx);
+                        }
+                        Some(ProposalState::ProposalFailed(_)) => {
+                            self.send(Msg::RetryProposal, window, cx);
+                        }
+                        Some(ProposalState::NoProposal) | None => {}
+                    }
+                    return true;
+                }
+                "c" => {
+                    if !matches!(
+                        self.proposal_state(cx),
+                        Some(ProposalState::NoProposal) | None
+                    ) {
+                        if mode == Mode::List {
+                            self.send(Msg::Open(it.id().clone()), window, cx);
+                        }
+                        self.send(Msg::StartCorrection, window, cx);
+                    }
+                    return true;
+                }
+                "n" => {
+                    self.send(Msg::Skip, window, cx);
+                    return true;
+                }
+                "l" => {
+                    self.send(Msg::CopyToLinear, window, cx);
+                    return true;
+                }
+                _ => {}
             }
             let Some(c) = ch.chars().next() else {
                 return false;

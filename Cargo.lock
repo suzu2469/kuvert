@@ -3559,6 +3559,8 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "kuvert-core",
+ "kuvert-runtime",
+ "kuvert-secrets",
 ]
 
 [[package]]

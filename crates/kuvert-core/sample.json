@@ -912,7 +912,7 @@
     },
     {
       "id": "hermes",
-      "via": "ローカル API",
+      "via": "Webhook · ゲートウェイ",
       "state": "ok",
       "writeBack": false
     }
