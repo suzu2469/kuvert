@@ -142,8 +142,11 @@ module decisionQueue {
     NoContent, ReplyBody("ai-reply"), ReplyBody("  "), Instruction("go-on"), Instruction(""),
     ANSWERS_FULL, AgentAnswers(Map(0 -> "choice-1")),
   )
-  pure val SUGGESTIONS: Set[{ kind: ActionKind, content: Content }] =
-    ALL_KINDS.map(k => CONTENTS.map(c => { kind: k, content: c })).flatten()
+  /// Claude が付けうる説明（検査の候補）。理由だけ、または理由と Linear でやること
+  pure val NOTE: ProposalNote = { rationale: "why", linearTodo: NoLinearTodo }
+  pure val LINEAR_NOTE: ProposalNote = { rationale: "why", linearTodo: LinearSteps({ comment: "comment-draft", state: "In Review" }) }
+  pure val SUGGESTIONS: Set[{ kind: ActionKind, content: Content, note: ProposalNote }] =
+    ALL_KINDS.map(k => CONTENTS.map(c => Set(NOTE, LINEAR_NOTE).map(n => { kind: k, content: c, note: n })).flatten()).flatten()
   pure val CLAUDE_ANSWERS: Set[PA::ClaudeAnswer] =
     Set(PA::ClaudeUnavailable, PA::ClaudeGarbled).union(SUGGESTIONS.map(s => PA::ClaudeSuggests(s)))
   /// 項目に合う提案（検査が承認まで届きやすいように）
@@ -802,6 +805,14 @@ module decisionQueue {
       | ProposalFailed(_) => true
     })
 
+  /// 「Linear でやること」は Linear の項目の提案にだけ付く（表示するだけ。合意 B6）
+  invariant linearTodoOnlyOnLinearItems =
+    db.proposals.keys().forall(id => match db.proposals.get(id) {
+      | Proposed(p) => sampleItem(id).source != Linear implies p.note.linearTodo == NoLinearTodo
+      | NoProposal => true
+      | ProposalFailed(_) => true
+    })
+
   /// 提案を作る・作り直すは、提案のほかは何も変えない（承認なしに、猶予にも確定にも監査ログにも進まない）
   invariant proposalsNeverActOnTheirOwn =
     Set(Ran(ProposeWf), Ran(RemakeWf)).contains(lastRun) implies and {
@@ -1213,12 +1224,12 @@ module decisionQueue {
 
   // --- 取り込み・提案・後回し・Hermes への返事 ---
 
-  pure val ANSWER_PROPOSAL: Proposal = { kind: AnswerAgent, content: ANSWERS_FULL, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection }
+  pure val ANSWER_PROPOSAL: Proposal = { kind: AnswerAgent, content: ANSWERS_FULL, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection, note: NOTE }
 
   /// 質問の待ちに AI が回答を提案し、そのまま承認すると、猶予の後に Hermes へ1回届く。「届いた」は受け付けられた後に記録する
   run clarifyProposalIsAcceptedAndDeliveredTest =
     init
-      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: ANSWERS_FULL })))
+      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: ANSWERS_FULL, note: NOTE })))
       .expect(and {
         proposalOf(db, "hm-db") == Proposed(ANSWER_PROPOSAL),
         db.queue == ALL_ITEMS,
@@ -1253,11 +1264,11 @@ module decisionQueue {
       .expect(and { db.queue == ALL_ITEMS.append(APPROVAL), outbox == [ItemIngested("hm-approve")], APPROVAL.destructive })
       .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
       .expect(and { lastRun == Rejected(IngestHermesFailed(IH::AlreadyKnown)), db == dbBefore, outbox == outboxBefore })
-      .then(runPropose("hm-approve", PA::ClaudeSuggests({ kind: Allow, content: NoContent })))
+      .then(runPropose("hm-approve", PA::ClaudeSuggests({ kind: Allow, content: NoContent, note: NOTE })))
       .then(runAccept("hm-approve"))
       .expect(and {
         db.awaiting == Showing({ item: APPROVAL, kind: Allow, content: NoContent,
-          basis: ByProposal({ kind: Allow, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection }) }),
+          basis: ByProposal({ kind: Allow, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection, note: NOTE }) }),
         db.pending == NothingPending,
       })
       .then(runAnswerConfirmation(AC::Proceed))
@@ -1284,35 +1295,36 @@ module decisionQueue {
   /// 表にない操作、操作に合わない中身、形の崩れた応答は捨てる。作れなかった項目は、もう一度頼める。提案があれば作り直しで
   run unusableProposalsAreDiscardedTest =
     init
-      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: Merge, content: NoContent })))
+      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: Merge, content: NoContent, note: NOTE })))
       .expect(proposalOf(db, "gm-billing") == ProposalFailed(ActionNotInTable))
-      .then(runPropose("sl-release", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("  ") })))
+      .then(runPropose("sl-release", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("  "), note: NOTE })))
       .expect(proposalOf(db, "sl-release") == ProposalFailed(ContentInvalid))
-      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: AgentAnswers(Map(0 -> "choice-1")) })))
+      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: AgentAnswers(Map(0 -> "choice-1")), note: NOTE })))
       .expect(proposalOf(db, "hm-db") == ProposalFailed(ContentInvalid))
       .then(runPropose("cc-migrate", PA::ClaudeGarbled))
       .expect(proposalOf(db, "cc-migrate") == ProposalFailed(MalformedAnswer))
-      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: ArchiveAll, content: NoContent })))
-      .expect(proposalOf(db, "gm-billing") == Proposed({ kind: ArchiveAll, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection }))
-      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: ArchiveAll, content: NoContent })))
+      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: ArchiveAll, content: NoContent, note: NOTE })))
+      .expect(proposalOf(db, "gm-billing") == Proposed({ kind: ArchiveAll, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection, note: NOTE }))
+      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: ArchiveAll, content: NoContent, note: NOTE })))
       .expect(and { lastRun == Rejected(ProposeFailed(PA::AlreadyProposed)), db == dbBefore })
 
   /// 作り直しは直しの文章が要る。失敗しても前の提案が残る。作り直した提案が前の提案を置き換え、承認すると見せるのは新しい本文
   run remakeNeedsCorrectionAndReplacesTest =
     init
-      .then(runPropose("sl-release", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("ai-reply") })))
-      .then(runRemake("sl-release", "  ", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("draft-b") })))
+      .then(runPropose("sl-release", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("ai-reply"), note: LINEAR_NOTE })))
+      .expect(proposalOf(db, "sl-release") == Proposed({ kind: SendReply, content: ReplyBody("ai-reply"), model: DEFAULT_MODEL, revision: 0, correction: NoCorrection, note: NOTE }))
+      .then(runRemake("sl-release", "  ", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("draft-b"), note: NOTE })))
       .expect(and { lastRun == Rejected(RemakeProposalFailed(RP::BlankCorrection)), db == dbBefore })
       .then(runRemake("sl-release", "shorter", PA::ClaudeUnavailable))
       .expect(and { lastRun == Rejected(RemakeProposalFailed(RP::RemakeFailed(CallFailed))), db == dbBefore })
       .then(changeModel("claude-other"))
-      .then(runRemake("sl-release", "shorter", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("draft-b") })))
+      .then(runRemake("sl-release", "shorter", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("draft-b"), note: NOTE })))
       .expect(proposalOf(db, "sl-release") == Proposed({
-        kind: SendReply, content: ReplyBody("draft-b"), model: "claude-other", revision: 1, correction: CorrectionText("shorter"),
+        kind: SendReply, content: ReplyBody("draft-b"), model: "claude-other", revision: 1, correction: CorrectionText("shorter"), note: NOTE,
       }))
       .then(runAccept("sl-release"))
       .expect(db.awaiting == Showing({ item: THREAD, kind: SendReply, content: ReplyBody("draft-b"),
-        basis: ByProposal({ kind: SendReply, content: ReplyBody("draft-b"), model: "claude-other", revision: 1, correction: CorrectionText("shorter") }) }))
+        basis: ByProposal({ kind: SendReply, content: ReplyBody("draft-b"), model: "claude-other", revision: 1, correction: CorrectionText("shorter"), note: NOTE }) }))
 
   /// 後回しにすると、項目はキューの最後に回り、ほかは何も変わらない（猶予中の操作も確定しない）。確認ダイアログを開いている間はできない
   run skipMovesItemToTheEndTest =
@@ -1348,6 +1360,8 @@ module decisionQueue {
       })
       .then(runIngestLinear(IL::Fetched(pageOf(2, 3))))
       .expect(and { note == LinearPageOverlapped, db == dbBefore, outbox == outboxBefore })
+      .then(runPropose("ln-214", PA::ClaudeSuggests({ kind: MarkDone, content: NoContent, note: LINEAR_NOTE })))
+      .expect(proposalOf(db, "ln-214") == Proposed({ kind: MarkDone, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection, note: LINEAR_NOTE }))
       .then(runChooseAction("ln-214", MarkDone))
       .then(advanceClock(10))
       .then(runFinalize)
@@ -1362,7 +1376,7 @@ module decisionQueue {
   run settledWaitLeavesQueueAndDialogTest =
     init
       .then(changeSettings(true, false, 10))
-      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: ANSWERS_FULL })))
+      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: ANSWERS_FULL, note: NOTE })))
       .then(runAccept("hm-db"))
       .expect(db.awaiting != NoDialog)
       .then(terminalAnswers("hm-db"))

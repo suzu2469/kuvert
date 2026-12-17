@@ -9,8 +9,9 @@
 // - 時刻は秒の整数（Time）。現在時刻は依存（Clock）から受け取り、ここでは引数にする。
 // - 文字列の中身（本文・下書き・回答・指示・直しの文章）は Quint では区別しない。空か空白だけか（isBlank）と、
 //   等しいかだけを使う。
-// - 通知の本文と AI の説明文（信頼できない入力）は、どの判断の入力にもしない。だから Item にも Proposal にも
-//   本文の項目を置いていない。選べる操作は項目の種類（ItemKind。各ソースの取り込みが決める）だけで決まる。
+// - 通知の本文と AI の説明文（信頼できない入力）は、どの判断の入力にもしない。だから Item には本文の項目を置いていない。
+//   提案の説明（ProposalNote: 理由と Linear でやること）は画面に出すために Proposal に持つが、どの判断の関数も読まない。
+//   選べる操作は項目の種類（ItemKind。各ソースの取り込みが決める）だけで決まる。
 // - 項目の種類ごとに持つもの（下書きは Thread・Mail・完了報告・停止、質問は Clarify）は、ここでは1つのレコードに
 //   まとめた。Rust では種類ごとの enum にする（合意のまとめの「Rust への対応」）。
 // - ソースの参照（SourceRef）は、Hermes に返事をするのに要るもの（セッション）だけを書いた。実際は Linear の
@@ -84,9 +85,17 @@ module queue {
   /// 直しの文章（Correction）= なし（最初の提案）OR 直しの文章（空・空白だけは不可）
   type Correction = NoCorrection | CorrectionText(str)
 
-  /// AI の提案（Proposal）。型付きの操作と中身、どのモデルで作ったか、何回目の作り直しか、どの直しで作ったか。
-  /// AI の説明文（理由）は表示するだけの信頼できない文で、ここには書かない
-  type Proposal = { kind: ActionKind, content: Content, model: ModelId, revision: int, correction: Correction }
+  /// Linear でやること（LinearTodo）= なし OR コメントの下書きと状態の案（合意 B6）。写して Linear で開くだけで、
+  /// kuvert は Linear に書かない（A3）。どちらかが空でもよい
+  type LinearTodo = NoLinearTodo | LinearSteps({ comment: str, state: str })
+
+  /// 提案の説明（ProposalNote）。AI の理由（「承認を推奨。理由は〜」）と Linear でやること。どちらも AI の出力で、
+  /// 表示するだけの信頼できない文。どの判断の関数も読まない（確認・猶予・送る中身は kind と content だけで決まる）
+  type ProposalNote = { rationale: str, linearTodo: LinearTodo }
+
+  /// AI の提案（Proposal）。型付きの操作と中身、どのモデルで作ったか、何回目の作り直しか、どの直しで作ったか、
+  /// 画面に出す説明
+  type Proposal = { kind: ActionKind, content: Content, model: ModelId, revision: int, correction: Correction, note: ProposalNote }
 
   /// 提案を作れなかった理由（ProposalFailure）= 呼び出しに失敗した（通信・API・キーがない）
   ///   OR 応答の形が崩れていた OR 表にない操作だった OR 中身が操作に合わない（空の本文、未回答の選択肢など）

@@ -44,7 +44,9 @@ workflow "提案を作る" =
 
 ```
 data 提案（Proposal） = 操作の種類（項目の種類の表にあるもの）AND 中身（操作に合うもの）AND モデル AND 作り直しの番号 AND 直しの文章
-                     （AI の理由の説明は表示するだけの信頼できない文。判断に使わない）
+                     AND 説明（ProposalNote。表示するだけの信頼できない文。判断に使わない）
+data 説明（ProposalNote） = AI の理由（「承認を推奨。理由は〜」）AND Linear でやること
+data Linear でやること（LinearTodo） = なし OR コメントの下書き AND 状態の案（Linear の項目の提案にだけ残す。合意 B6）
 data 提案の状態（ProposalState） = まだない OR 提案がある OR 作れなかった（理由つき）
 data 作れなかった理由（ProposalFailure） = 呼べなかった OR 形が崩れていた OR 表にない操作 OR 中身が合わない
 data モデル（ModelId） = 空でない文字列。設定で選ぶ（既定 claude-opus-5-5）

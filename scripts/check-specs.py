@@ -15,6 +15,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPECS = os.path.join(ROOT, "docs", "workflows")
 QUINT = ["npx", "-y", "@informalsystems/quint@0.35.0"]
 RUN_ARGS = ["--max-steps=30", "--max-samples=20000"]
+# A broken invariant stops the run at its first violation, so a larger budget only costs time on the
+# rarest paths (a blank draft sent by hand is reached in about 0.2% of traces).
+MUTATION_ARGS = ["--max-steps=30", "--max-samples=100000"]
 SHELL = os.name == "nt"  # npx is a .cmd on Windows
 
 FILES = [
@@ -166,6 +169,10 @@ MUTATIONS = [
      "Ok(CA::decideConfirmation(db, target, p.kind, p.content, ByProposal(p), now))",
      "Ok(startGrace(db, target, Act({ kind: p.kind, content: p.content }), NoDialogNeeded, ByProposal(p), now))",
      "提案を承認したら確認を飛ばす"),
+    ("linearTodoOnlyOnLinearItems", "decision-queue.qnt", "propose-action.qnt",
+     "note: shapeNote(target, s.note) })",
+     "note: s.note })",
+     "Linear でやることを、どの項目の提案にも残す"),
     ("remakeNeedsCorrection", "decision-queue.qnt", "remake-proposal.qnt",
      "if (isBlank(text)) Err(BlankCorrection)",
      "if (text == \"\") Err(BlankCorrection)",
@@ -228,7 +235,7 @@ def main():
                 continue
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(mutated)
-            code, text = quint(["run", spec, "--invariant", invariant] + RUN_ARGS, tmp)
+            code, text = quint(["run", spec, "--invariant", invariant] + MUTATION_ARGS, tmp)
             violated = "[violation]" in text
             first = next((l for l in text.splitlines() if "violation" in l.lower()), text.strip().splitlines()[-1] if text.strip() else "")
             print(f"{invariant}: {'violated as expected' if violated else 'NOT VIOLATED'} | {what} | {first.strip()}", flush=True)
