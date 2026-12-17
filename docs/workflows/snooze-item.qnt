@@ -9,6 +9,7 @@
 // - 「今夜」「明日の朝」「来週」を時刻にするのは依存（ResolveSnoozeTime。暦とタイムゾーンを知っている）。
 //   検査では現在時刻からの秒数で答える（SNOOZE_OFFSETS）。答えは現在時刻より後、が前提。
 // - スヌーズは時刻を選ぶこと自体が明示の判断なので、送る前の確認は出さない（モックと同じ）。取り消しの猶予は通す。
+// - スヌーズは手で選ぶ（AI はスヌーズを提案しない。提案は項目の種類の表の操作だけ）。
 module snoozeItem {
 
   import queue.* from "./queue"
@@ -53,7 +54,7 @@ module snoozeItem {
         | Err(error) => Err(error)
         | Ok(found) => match ensureSnoozable(found) {
           | Err(error) => Err(error)
-          | Ok(target) => Ok(startGrace(db, target, SnoozeUntil({ option: command.option, until: resolve(command.option, now) }), NoDialogNeeded, now))
+          | Ok(target) => Ok(startGrace(db, target, SnoozeUntil({ option: command.option, until: resolve(command.option, now) }), NoDialogNeeded, ByHand, now))
         }
       }
     }

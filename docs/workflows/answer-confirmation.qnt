@@ -8,6 +8,8 @@
 // 仕様に書いたこと / 書かなかったこと:
 // - 確定する中身は、確認ダイアログで見せた中身（プレビュー）。確認の間に下書きが変わっても、今の下書きから作り直さない。
 // - 猶予中に置く項目は、キューにある今の項目（取り消したら、それをキューに戻す）。
+// - Hermes 側で待ちが解消されたら、取り込み（ingest-hermes.qnt）がその項目の確認ダイアログを閉じる。だから
+//   「見せていた項目がもうキューにない」は、この仕様の中では起きない。
 module answerConfirmation {
 
   import queue.* from "./queue"
@@ -19,7 +21,7 @@ module answerConfirmation {
   type AnswerConfirmationError =
     // 確認ダイアログを開いていない
     | NoConfirmationOpen
-    // 見せていた項目が、もうキューにない（今回の範囲では起きない。取り込みが項目を消すようになったときのため）
+    // 見せていた項目が、もうキューにない
     | ItemNoLongerInQueue
 
   /// ステップ1: 確認待ちを読み込む（FindPreview）
@@ -37,7 +39,7 @@ module answerConfirmation {
 
   /// 送る前の確認に答える（AnswerConfirmation）
   /// やめる: 確認待ちを閉じるだけ（項目はキューに残る）
-  /// 進める: 見せた中身のまま、確認済みとして猶予を始める
+  /// 進める: 見せた中身のまま、確認済みとして猶予を始める（出どころもプレビューのまま）
   pure def answerConfirmation(db: Db, answer: ConfirmationAnswer, now: Time): Result[Saved, AnswerConfirmationError] =
     match findPreview(db) {
       | Err(error) => Err(error)
@@ -50,6 +52,7 @@ module answerConfirmation {
               current,
               Act({ kind: preview.kind, content: preview.content }),
               ConfirmedInDialog(preview.content),
+              preview.basis,
               now,
             ))
         }

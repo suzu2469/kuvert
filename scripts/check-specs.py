@@ -3,6 +3,7 @@
 Usage (from any folder):  python scripts/check-specs.py
 Needs Node.js (npx). The last line is ALL CHECKS PASSED or SOME CHECKS FAILED (exit code 1).
 Each mutation edits a copy of docs/workflows in a temp folder, so the specs are never changed.
+A mutation is one (old, new) replacement, or a tuple of them applied together.
 """
 import os
 import shutil
@@ -19,7 +20,9 @@ SHELL = os.name == "nt"  # npx is a .cmd on Windows
 FILES = [
     "queue.qnt", "choose-action.qnt", "snooze-item.qnt", "answer-confirmation.qnt",
     "undo-pending-action.qnt", "finalize-pending-action.qnt", "wake-snoozed-items.qnt",
-    "reconnect-source.qnt", "decision-queue.qnt", "summarize-inflow.qnt",
+    "reconnect-source.qnt", "ingest-linear.qnt", "ingest-hermes.qnt", "propose-action.qnt",
+    "remake-proposal.qnt", "accept-proposal.qnt", "skip-item.qnt", "apply-to-source.qnt",
+    "decision-queue.qnt", "summarize-inflow.qnt",
 ]
 
 
@@ -35,6 +38,7 @@ def section(title):
 
 # (invariant to break, spec, file, old, new, what the mutation does)
 MUTATIONS = [
+    # --- 合意済みの性質（今の 19 個のうち、置き換えた auditNeverClaimsReflected を除く 18 個） ---
     ("confirmationRequiredGoesThroughDialog", "decision-queue.qnt", "choose-action.qnt",
      "if (needsConfirm(db.settings, target, kind))",
      "if (needsConfirm(db.settings, target, kind) and kind != MarkDone)",
@@ -52,7 +56,7 @@ MUTATIONS = [
      "val previous = { db: db, events: [] }",
      "次の操作で前の猶予中の操作を確定しない"),
     ("everyItemInExactlyOnePlace", "decision-queue.qnt", "undo-pending-action.qnt",
-     "queue: insertAt(db.queue, p.index, p.item),",
+     "queue: if (resolved) db.queue else insertAt(db.queue, p.index, p.item),",
      "queue: db.queue,",
      "取り消しても項目をキューに戻さない"),
     ("undoneNeverFinalizedAndFinalizedNeverUndone", "decision-queue.qnt", "undo-pending-action.qnt",
@@ -79,10 +83,6 @@ MUTATIONS = [
      "Act({ kind: preview.kind, content: preview.content }),",
      "Act({ kind: preview.kind, content: match current.draft { | DraftText(t) => if (preview.kind == SendReply) ReplyBody(t) else preview.content | NoDraft => preview.content } }),",
      "確定するときに今の下書きから本文を作り直す"),
-    ("auditNeverClaimsReflected", "decision-queue.qnt", "queue.qnt",
-     "reflection: NotReflected,",
-     "reflection: Reflected,",
-     "猶予を始めた記録を反映済みにする"),
     ("failureSavesNothing", "decision-queue.qnt", "decision-queue.qnt",
      "| Err(_) => db\n    }\n    val newEvents",
      "| Err(_) => { ...db, awaiting: NoDialog }\n    }\n    val newEvents",
@@ -115,7 +115,80 @@ MUTATIONS = [
      "action runSummarizeInflow: bool = all {\n    daily' = daily,",
      "action runSummarizeInflow: bool = all {\n    daily' = [],",
      "集計のあとに日ごとの件数を消す"),
+
+    # --- 今回足した性質と、広げた性質 ---
+    ("everyItemInExactlyOnePlace", "decision-queue.qnt", "queue.qnt",
+     "pure def isKnown(d: Db, id: ItemId): bool = placesOf(d, id) > 0",
+     "pure def isKnown(d: Db, id: ItemId): bool = d.queue.select(element => element.id == id).length() > 0",
+     "取り込みがキューだけを見て、確定済み・猶予中・解消済みの項目を足し直す"),
+    ("noLostLinearNotifications", "decision-queue.qnt", "ingest-linear.qnt",
+     "{ db: { ...added.db, linearCursor: last }, events: added.events }",
+     "{ db: { ...added.db, linearCursor: last + 1 }, events: added.events }",
+     "カーソルを読んだ最後の通知の次まで進める（1件飛ばす）"),
+    ("resolvedWaitsLeaveTheQueue", "decision-queue.qnt", "ingest-hermes.qnt",
+     "snoozed: db.snoozed.select(s => s.item.id != id),",
+     "snoozed: db.snoozed,",
+     "解消された待ちを、スヌーズ中から外さない"),
+    ("resolvedWaitsLeaveTheQueue", "decision-queue.qnt", "queue.qnt",
+     "if (db.resolvedWaits.contains(p.item.id)) { ...db, dismissed: db.dismissed.union(Set(p.item.id)) }",
+     "if (false) { ...db, dismissed: db.dismissed.union(Set(p.item.id)) }",
+     "猶予中に解消された待ちのスヌーズを、確定でスヌーズ中に入れる（検査で見つけた不具合を戻す）"),
+    ("noReplyToResolvedWait", "decision-queue.qnt", "apply-to-source.qnt",
+     "else if (db.resolvedWaits.contains(entry.itemId))",
+     "else if (false)",
+     "解消済みかを見ずに Hermes に返事を送る"),
+    ("reflectedOnlyAfterDelivery", "decision-queue.qnt", "apply-to-source.qnt",
+     "| HermesUnreachable => { db: { ...db, log: setReflection(db.log, request.entryId, SendFailed) }, events: [] }",
+     "| HermesUnreachable => { db: { ...db, log: setReflection(db.log, request.entryId, Reflected) }, events: [] }",
+     "届かなかったのに「届いた」と記録する"),
+    ("nothingIsSentExceptToHermes", "decision-queue.qnt", "apply-to-source.qnt",
+     (("if (entry.source == Hermes) match entry.operation {", "if (true) match entry.operation {"),
+      ("| _ => NoSend\n      }\n    } else NoSend", "| _ => SendToHermes(PromptReply(\"done\"))\n      }\n    } else NoSend")),
+     None,
+     "ソースを見ずに、完了も元のサービスに返す（Linear の既読化を入れる）"),
+    ("hermesGetsAtMostOneReplyPerEntry", "decision-queue.qnt", "apply-to-source.qnt",
+     "pure def idempotencyKey(entry: LogEntry): int = entry.id",
+     "pure def idempotencyKey(entry: LogEntry): int = if (entry.reflection == SendFailed) entry.id + 100 else entry.id",
+     "送り直すときに新しい input_id を作る"),
+    ("proposalsComeFromItemKind", "decision-queue.qnt", "propose-action.qnt",
+     "if (not(actionsFor(target.kind).contains(s.kind))) Err(ActionNotInTable)",
+     "if (false) Err(ActionNotInTable)",
+     "表にない操作の提案も受け取る"),
+    ("proposalsNeverActOnTheirOwn", "decision-queue.qnt", "propose-action.qnt",
+     "| Ok(proposal) => Ok({ db: { ...db, proposals: db.proposals.put(id, Proposed(proposal)) }, events: [] })",
+     "| Ok(proposal) => Ok(if (proposal.kind == MarkDone) startGrace({ ...db, proposals: db.proposals.put(id, Proposed(proposal)) }, target, Act({ kind: MarkDone, content: NoContent }), NoDialogNeeded, ByProposal(proposal), 0) else { db: { ...db, proposals: db.proposals.put(id, Proposed(proposal)) }, events: [] })",
+     "片付けの提案は承認を待たずに猶予を始める"),
+    ("acceptedProposalIsWhatWasProposed", "decision-queue.qnt", "accept-proposal.qnt",
+     "Ok(CA::decideConfirmation(db, target, p.kind, p.content, ByProposal(p), now))",
+     "Ok(CA::decideConfirmation(db, target, p.kind, match target.draft { | DraftText(t) => if (p.kind == SendReply) ReplyBody(t) else p.content | NoDraft => p.content }, ByProposal(p), now))",
+     "提案を承認したのに、今の下書きから本文を作る"),
+    ("destructiveAllowAlwaysConfirmed", "decision-queue.qnt", "accept-proposal.qnt",
+     "Ok(CA::decideConfirmation(db, target, p.kind, p.content, ByProposal(p), now))",
+     "Ok(startGrace(db, target, Act({ kind: p.kind, content: p.content }), NoDialogNeeded, ByProposal(p), now))",
+     "提案を承認したら確認を飛ばす"),
+    ("remakeNeedsCorrection", "decision-queue.qnt", "remake-proposal.qnt",
+     "if (isBlank(text)) Err(BlankCorrection)",
+     "if (text == \"\") Err(BlankCorrection)",
+     "空白だけの直しの文章で作り直せる"),
+    ("skipChangesOnlyOrder", "decision-queue.qnt", "skip-item.qnt",
+     "else Ok({ db: { ...db, queue:",
+     "else Ok({ db: { ...finalizeCurrent(db).db, queue:",
+     "後回しで、前の猶予中の操作を確定する（次の操作と取り違える）"),
+    ("repliesAreNeverBlank", "decision-queue.qnt", "choose-action.qnt",
+     "if (isBlank(text)) Err(BlankInstruction)",
+     "if (text == \"\") Err(BlankInstruction)",
+     "空白だけの次の指示を送れる"),
 ]
+
+
+def apply_mutation(src, old, new):
+    pairs = old if isinstance(old, tuple) else ((old, new),)
+    for o, n in pairs:
+        count = src.count(o)
+        if count != 1:
+            return None, count
+        src = src.replace(o, n)
+    return src, 1
 
 
 def main():
@@ -137,7 +210,7 @@ def main():
         code, text = quint(["run", spec] + RUN_ARGS, SPECS)
         summary = text[text.find("[ok]"):] if "[ok]" in text else text[-4000:]
         print(summary)
-        ok = ok and code == 0
+        ok = ok and code == 0 and "[ok]" in text
 
     section("mutations: break each invariant once (expect a violation)")
     for invariant, spec, target, old, new, what in MUTATIONS:
@@ -148,17 +221,17 @@ def main():
             path = os.path.join(tmp, target)
             with open(path, encoding="utf-8") as fh:
                 src = fh.read()
-            count = src.count(old)
-            if count != 1:
+            mutated, count = apply_mutation(src, old, new)
+            if mutated is None:
                 print(f"{invariant}: MUTATION NOT APPLIED ({count} matches in {target})")
                 ok = False
                 continue
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(src.replace(old, new))
+                fh.write(mutated)
             code, text = quint(["run", spec, "--invariant", invariant] + RUN_ARGS, tmp)
             violated = "[violation]" in text
             first = next((l for l in text.splitlines() if "violation" in l.lower()), text.strip().splitlines()[-1] if text.strip() else "")
-            print(f"{invariant}: {'violated as expected' if violated else 'NOT VIOLATED'} | {what} | {first.strip()}")
+            print(f"{invariant}: {'violated as expected' if violated else 'NOT VIOLATED'} | {what} | {first.strip()}", flush=True)
             if not violated:
                 ok = False
                 print(text[-3000:])

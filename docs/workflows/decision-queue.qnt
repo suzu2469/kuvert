@@ -1,8 +1,8 @@
 // 判断待ちキュー（DecisionQueue）の状態の遷移と、ワークフローをまたいで守る性質
 //
 // 各ワークフローの判断（choose-action.qnt など）を import して使い、ここでは書き直さない。ここに書くのは、
-// 保存される状態、1回の実行ごとの遷移、利用者と時計が変える世界、守る性質、届いてほしい結果、シナリオ。
-// 流れの説明は README.md と各ワークフローの文書。
+// 保存される状態、1回の実行ごとの遷移、利用者・時計・Linear・Hermes・Claude が変える世界、守る性質、届いてほしい結果、
+// シナリオ。流れの説明は README.md と各ワークフローの文書。
 // 検査（このフォルダーで実行する）:
 //   quint typecheck decision-queue.qnt
 //   quint test decision-queue.qnt
@@ -10,13 +10,16 @@
 //
 // 仕様に書いたこと / 書かなかったこと:
 // - 保存先は1つ（Db）。1回のワークフローの実行を、Db への1回の書き込みとアウトボックスへの追記で表す。
-// - 利用者が下書きを直す・質問に答えを入れる・設定を変える、時計が進む、ソースの認証が切れる、はワークフローではなく
-//   世界の変化（WorldChanged）として書いた。下書きの編集と回答の入力は、確定まで外に何も出ない入力の保持なので、
-//   ルールがない（ルール11）。
+// - 利用者が下書きを直す・質問に答えを入れる・設定を変える、時計が進む、ソースの認証が切れる、Linear に通知が増える、
+//   Hermes に待ちができる・ターミナルで答える、はワークフローではなく世界の変化として書いた。
 // - 確認ダイアログを開いている間の下書きの編集も選べるようにした（画面では塞いでいるが、性質はそれに頼らない）。
-// - 前提: 項目は検査の最初にすべてキューにあり、新しく届かない（取り込みは範囲の外）。取り込みが、キュー・猶予中・
-//   確定済み・スヌーズ中のどこかにある項目をもう一度足さないことは、取り込みの仕様で決める（合意 7）。
-// - 各サービスへの反映（ActionFinalized を受けて動く）は書かない。アウトボックスに積むところまで。
+// - 検査を始めるとき、キューにはサンプルの4件がある（取り込み済み）。Linear の通知3件と Hermes の待ち3件が、
+//   検査の途中で届きうる。
+// - Hermes の webhook は、何度でも、遅れて、または届かずに終わる（取り直しが拾う）。アウトボックスの ActionFinalized
+//   も何度でも届く（少なくとも1回）。「送れなかった」の再試行も同じ遷移（replySend）で表す。
+// - Hermes への送信はトランザクションの外。送る（replySend）と記録する（replyRecord）を別の遷移にし、その間で
+//   落ちる（crashAfterSend）も書いた。Hermes が受け付けたのに応答が届かない（ResponseLost）も書いた。
+// - Claude の答えは、検査では候補の集合から選ぶ（呼べない、形が崩れた、表にない操作、合わない中身、正しい提案）。
 module decisionQueue {
 
   import queue.* from "./queue"
@@ -27,6 +30,13 @@ module decisionQueue {
   import finalizePendingAction as FP from "./finalize-pending-action"
   import wakeSnoozedItems as WS from "./wake-snoozed-items"
   import reconnectSource as RS from "./reconnect-source"
+  import ingestLinear as IL from "./ingest-linear"
+  import ingestHermes as IH from "./ingest-hermes"
+  import proposeAction as PA from "./propose-action"
+  import remakeProposal as RP from "./remake-proposal"
+  import acceptProposal as AP from "./accept-proposal"
+  import skipItem as SK from "./skip-item"
+  import applyToSource as AS from "./apply-to-source"
 
   // =====================================================================
   // ワークフローの名前と失敗（検査の記録に使う）
@@ -34,6 +44,7 @@ module decisionQueue {
 
   type Workflow =
     | ChooseActionWf | SnoozeItemWf | AnswerConfirmationWf | UndoWf | FinalizeWf | WakeWf | ReconnectWf
+    | IngestLinearWf | IngestHermesWf | ProposeWf | RemakeWf | AcceptProposalWf | SkipWf | ApplyWf
 
   type WorkflowError =
     | ChooseActionFailed(CA::ChooseActionError)
@@ -42,6 +53,13 @@ module decisionQueue {
     | UndoFailed(UP::UndoError)
     | FinalizeFailed(FP::FinalizeError)
     | ReconnectFailed(RS::ReconnectError)
+    | IngestLinearFailed(IL::IngestLinearError)
+    | IngestHermesFailed(IH::IngestHermesError)
+    | ProposeFailed(PA::ProposeActionError)
+    | RemakeProposalFailed(RP::RemakeProposalError)
+    | AcceptFailed(AP::AcceptProposalError)
+    | SkipFailed(SK::SkipItemError)
+    | ApplyFailed(AS::ApplyToSourceError)
 
   pure def mapErr(r: Result[Saved, e], f: e => WorkflowError): Result[Saved, WorkflowError] =
     match r {
@@ -50,45 +68,88 @@ module decisionQueue {
     }
 
   // =====================================================================
-  // 検査で使う世界（サンプルの架空の項目。design/sample-data.js から4件）
+  // 検査で使う世界（サンプルの架空の項目。design/sample-data.js から4件と、これから届く通知・待ち）
   // =====================================================================
 
   /// Claude Code の許可の要求。破壊的変更（DROP TABLE 1 件）を含む
   pure val PERMISSION: Item = {
     id: "cc-migrate", source: ClaudeCode, kind: Permission, destructive: true,
-    draft: NoDraft, questions: [], answers: Map(),
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
   }
   /// Slack のスレッド。下書きがある
   pure val THREAD: Item = {
     id: "sl-release", source: Slack, kind: Thread, destructive: false,
-    draft: DraftText("draft-a"), questions: [], answers: Map(),
-  }
-  /// Hermes の質問。選択肢の質問2つと、自由に書く質問1つ
-  pure val CLARIFY: Item = {
-    id: "hm-db", source: Hermes, kind: Clarify, destructive: false,
-    draft: NoDraft, questions: [ChoiceQuestion, ChoiceQuestion, FreeQuestion], answers: Map(),
+    draft: DraftText("draft-a"), questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
   }
   /// Gmail の束ねたお知らせ。まとめてアーカイブするだけ（スヌーズできない）
   pure val BUNDLE: Item = {
     id: "gm-billing", source: Gmail, kind: Bundle, destructive: false,
-    draft: NoDraft, questions: [], answers: Map(),
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
   }
 
+  /// Hermes の待ち。hm-db（セッション s2 の質問。選択肢の質問2つと自由に書く質問1つ）は検査の最初からキューにある
+  pure val HERMES_WAITS: List[IH::HermesWait] = [
+    { itemId: "hm-db", session: "s2", wait: IH::ClarifyWait([ChoiceQuestion, ChoiceQuestion, FreeQuestion]) },
+    { itemId: "hm-approve", session: "s1", wait: IH::ApprovalWait },
+    { itemId: "hm-turn", session: "s1", wait: IH::TurnEndedWait },
+    { itemId: "hm-stop", session: "s2", wait: IH::StoppedWait },
+  ]
+  pure val HERMES_WAIT_IDS: Set[ItemId] = Set("hm-db", "hm-approve", "hm-turn", "hm-stop")
+  pure def hermesWait(id: ItemId): IH::HermesWait =
+    HERMES_WAITS.foldl(HERMES_WAITS[0], (found, w) => if (w.itemId == id) w else found)
+
+  /// Hermes の質問（hm-db）
+  pure val CLARIFY: Item = IH::toItem(hermesWait("hm-db"))
+  pure val APPROVAL: Item = IH::toItem(hermesWait("hm-approve"))
+  pure val TURN: Item = IH::toItem(hermesWait("hm-turn"))
+  pure val STOP: Item = IH::toItem(hermesWait("hm-stop"))
+
+  /// Linear の通知（番号の順）。3つ目はリアクションで、取り込まない
+  pure val LINEAR_NOTIFICATIONS: List[IL::LinearNotification] = [
+    { seq: 1, itemId: "ln-214", notificationType: IL::AssignedToYou },
+    { seq: 2, itemId: "ln-215", notificationType: IL::Mentioned },
+    { seq: 3, itemId: "ln-216", notificationType: IL::Reacted },
+  ]
+  pure val LN_214: Item = IL::toItem(LINEAR_NOTIFICATIONS[0], Issue)
+  pure val LN_215: Item = IL::toItem(LINEAR_NOTIFICATIONS[1], Issue)
+
+  /// 番号が from から to までの Linear の通知（古い順）
+  pure def pageOf(fromSeq: int, toSeq: int): List[IL::LinearNotification] =
+    LINEAR_NOTIFICATIONS.select(n => n.seq >= fromSeq and n.seq <= toSeq)
+
   pure val ALL_ITEMS: List[Item] = [PERMISSION, THREAD, CLARIFY, BUNDLE]
-  pure val ITEM_IDS: Set[ItemId] = Set("cc-migrate", "sl-release", "hm-db", "gm-billing")
+  pure val CATALOG: List[Item] = ALL_ITEMS.concat([LN_214, LN_215, APPROVAL, TURN, STOP])
+  pure val ITEM_IDS: Set[ItemId] = CATALOG.foldl(Set("ln-216"), (ids, element) => ids.union(Set(element.id)))
 
   pure def sampleItem(id: ItemId): Item =
-    ALL_ITEMS.foldl(PERMISSION, (found, element) => if (element.id == id) element else found)
+    CATALOG.foldl(PERMISSION, (found, element) => if (element.id == id) element else found)
 
   pure val ALL_KINDS: Set[ActionKind] = Set(
-    Approve, Merge, SendReply, React, Allow, Deny, AllowForSession, AnswerAgent,
-    SetStatus, Rerun, MarkDone, Archive, ArchiveAll,
+    Approve, Merge, SendReply, React, Allow, Deny, AllowForSession, AnswerAgent, SendInstruction,
+    Rerun, MarkDone, Archive, ArchiveAll,
   )
   pure val ALL_SOURCES: Set[Source] = Set(GitHub, Gmail, Slack, Linear, ClaudeCode, Hermes)
   pure val SNOOZE_OPTIONS: Set[SnoozeOption] = Set(InOneHour, Tonight, TomorrowMorning, NextWeek)
   pure val DRAFT_TEXTS: Set[str] = Set("", "  ", "draft-a", "draft-b")
   pure val ANSWER_TEXTS: Set[str] = Set("choice-1", "choice-2")
   pure val CLOCK_STEPS: Set[Time] = Set(1, 5, 10, 30, 3600, 86400, 604800)
+  pure val CORRECTION_TEXTS: Set[str] = Set("", "  ", "shorter")
+  pure val MODELS: Set[ModelId] = Set(DEFAULT_MODEL, "claude-other")
+
+  /// Claude が提案しうる中身（検査の候補）
+  pure val ANSWERS_FULL: Content = AgentAnswers(Map(0 -> "choice-1", 1 -> "choice-2"))
+  pure val CONTENTS: Set[Content] = Set(
+    NoContent, ReplyBody("ai-reply"), ReplyBody("  "), Instruction("go-on"), Instruction(""),
+    ANSWERS_FULL, AgentAnswers(Map(0 -> "choice-1")),
+  )
+  pure val SUGGESTIONS: Set[{ kind: ActionKind, content: Content }] =
+    ALL_KINDS.map(k => CONTENTS.map(c => { kind: k, content: c })).flatten()
+  pure val CLAUDE_ANSWERS: Set[PA::ClaudeAnswer] =
+    Set(PA::ClaudeUnavailable, PA::ClaudeGarbled).union(SUGGESTIONS.map(s => PA::ClaudeSuggests(s)))
+  /// 項目に合う提案（検査が承認まで届きやすいように）
+  pure def goodSuggestions(target: Item): Set[PA::ClaudeAnswer] =
+    SUGGESTIONS.filter(s => actionsFor(target.kind).contains(s.kind) and contentFits(target, s.kind, s.content))
+      .map(s => PA::ClaudeSuggests(s))
 
   /// 依存: スヌーズの時刻を求める（ResolveSnoozeTime）。検査では現在時刻からの秒数
   pure def resolveSnoozeTime(option: SnoozeOption, t: Time): Time =
@@ -99,68 +160,156 @@ module decisionQueue {
       | NextWeek => t + 518400
     }
 
-  /// モックの初期設定: エージェントへの回答・片付けは確認しない、取り消しの猶予は 10 秒。Linear は再認証が必要
+  /// モックの初期設定: エージェントへの回答・片付けは確認しない、取り消しの猶予は 10 秒、モデルは既定。Linear は再認証が必要
   pure val INITIAL_DB: Db = {
     queue: ALL_ITEMS,
     awaiting: NoDialog,
     pending: NothingPending,
     finalized: Set(),
     snoozed: [],
+    dismissed: Set(),
+    resolvedWaits: Set(),
+    proposals: Map(),
+    linearCursor: 0,
     log: [],
     sources: Map(GitHub -> Connected, Gmail -> Connected, Slack -> Connected, Linear -> NeedsReauth, ClaudeCode -> Connected, Hermes -> Connected),
-    settings: { confirm: Map(AgentCategory -> false, HousekeepingCategory -> false), grace: 10 },
+    settings: { confirm: Map(AgentCategory -> false, HousekeepingCategory -> false), grace: 10, model: DEFAULT_MODEL },
+  }
+
+  // ---------------------------------------------------------------------
+  // 外の世界（実装の状態ではない）: Linear の通知、Hermes の待ちと、kuvert の返事で Hermes に起きたこと
+  // ---------------------------------------------------------------------
+
+  /// Hermes が kuvert の返事で動いた1回（承認・回答を受け付けた、指示を受け付けた）
+  type Effect = { itemId: ItemId, entryId: EntryId, key: int }
+  /// kuvert が外部へ送った1回（どのソースへ、送ったときに kuvert がその待ちを解消済みと知っていたか）
+  type SendCall = { entryId: EntryId, source: Source, resolvedAtSend: bool }
+  type World = {
+    // Linear に出た通知の数（番号 1 から）
+    linearPublished: int,
+    // Hermes が出した待ちと、まだ開いている待ち
+    hermesRaised: Set[ItemId],
+    hermesOpen: Set[ItemId],
+    effects: List[Effect],
+    // prompt.submit で受け付けた input_id
+    admitted: Set[int],
+    sendCalls: List[SendCall],
+  }
+  pure val INITIAL_WORLD: World = {
+    linearPublished: 0, hermesRaised: Set("hm-db"), hermesOpen: Set("hm-db"), effects: [], admitted: Set(), sendCalls: [],
+  }
+
+  /// ゲートウェイの様子 = つながる OR つながらない OR 受け付けたが応答が届かない（時間切れ）
+  type GatewayMode = GatewayUp | GatewayDown | ResponseLost
+
+  /// Hermes が返事を受け取る（腐敗防止層の向こうで起きること。実験で確かめた振る舞い）
+  pure def hermesReceive(w: World, request: AS::ReplyRequest, source: Source, resolved: bool, mode: GatewayMode): { world: World, answer: AS::HermesAnswer } = {
+    val called = { ...w, sendCalls: w.sendCalls.append({ entryId: request.entryId, source: source, resolvedAtSend: resolved }) }
+    val effect = { itemId: request.itemId, entryId: request.entryId, key: request.key }
+    val outcome = match request.reply {
+      // prompt.submit: 同じ input_id なら同じ受付を返し、2回目は届けない
+      | PromptReply(_) =>
+        if (called.admitted.contains(request.key)) { world: called, answer: AS::HermesAccepted }
+        else {
+          world: { ...called, admitted: called.admitted.union(Set(request.key)), effects: called.effects.append(effect), hermesOpen: called.hermesOpen.exclude(Set(request.itemId)) },
+          answer: AS::HermesAccepted,
+        }
+      // approval.respond・clarify.lock: 開いている待ちにだけ1回。あとは already_resolved・stale_generation・expired
+      | _ =>
+        if (called.hermesOpen.contains(request.itemId)) {
+          world: { ...called, effects: called.effects.append(effect), hermesOpen: called.hermesOpen.exclude(Set(request.itemId)) },
+          answer: AS::HermesAccepted,
+        }
+        else { world: called, answer: AS::HermesAlreadyResolved }
+    }
+    match mode {
+      | GatewayDown => { world: called, answer: AS::HermesUnreachable }
+      | ResponseLost => { world: outcome.world, answer: AS::HermesUnreachable }
+      | GatewayUp => outcome
+    }
   }
 
   // =====================================================================
   // 状態
   // =====================================================================
 
-  /// 保存される状態（キュー、確認待ち、猶予中、確定済み、スヌーズ中、監査ログ、接続、設定）
+  /// 保存される状態（キュー、確認待ち、猶予中、確定済み、スヌーズ中、解消済み、提案、カーソル、監査ログ、接続、設定）
   var db: Db
-  /// アウトボックス（各サービスに反映する・取り込みに知らせるイベント）
+  /// アウトボックス（各サービスに反映する・取り込み・提案を作るに知らせるイベント）
   var outbox: List[QueueEvent]
   /// 外の世界: 現在時刻（依存 Clock が答える）
   var now: Time
+  /// 外の世界: Linear と Hermes
+  var world: World
+  /// Hermes に送って、まだ記録していない返事（処理の途中。DB にはない。空か1つ）
+  var inFlight: List[{ request: AS::ReplyRequest, answer: AS::HermesAnswer }]
 
-  // 検査のための記録（実装にはない）: 直前の遷移、遷移の前の状態、記録を作ったときの設定、確定・取り消しの履歴
-  type LastRun = NotRunYet | Ran(Workflow) | Rejected(WorkflowError) | WorldChanged
+  // 検査のための記録（実装にはない）: 直前の遷移、遷移の前の状態、記録を作ったときの設定、確定・取り消しの履歴、
+  // 知っている項目、送れなかったことのある記録、送信と記録の間で落ちた記録、直前の遷移の補足
+  type LastRun = NotRunYet | Ran(Workflow) | Rejected(WorkflowError) | WorldChanged | ExternalCall | Crashed
+  type Note =
+    | NoNote | LinearPageOverlapped | TurnSuperseded
+    | NothingSentNote | AlreadyHandledNote | NotSentResolvedNote | ReplyRecorded(AS::HermesAnswer)
   type Checks = {
     settingsAtChoice: EntryId -> Settings,
     everFinalized: Set[EntryId],
     everUndone: Set[EntryId],
     undoneAt: EntryId -> Time,
+    known: Set[ItemId],
+    everSendFailed: Set[EntryId],
+    crashedEntries: Set[EntryId],
   }
   var lastRun: LastRun
+  var note: Note
   var dbBefore: Db
   var outboxBefore: List[QueueEvent]
   var checks: Checks
+
+  pure def idsOf(items: List[Item]): Set[ItemId] = items.foldl(Set(), (ids, element) => ids.union(Set(element.id)))
 
   action init = all {
     db' = INITIAL_DB,
     outbox' = [],
     now' = 0,
+    world' = INITIAL_WORLD,
+    inFlight' = [],
     lastRun' = NotRunYet,
+    note' = NoNote,
     dbBefore' = INITIAL_DB,
     outboxBefore' = [],
-    checks' = { settingsAtChoice: Map(), everFinalized: Set(), everUndone: Set(), undoneAt: Map() },
+    checks' = {
+      settingsAtChoice: Map(), everFinalized: Set(), everUndone: Set(), undoneAt: Map(),
+      known: idsOf(ALL_ITEMS), everSendFailed: Set(), crashedEntries: Set(),
+    },
   }
 
   pure def idsInState(log: List[LogEntry], state: EntryState): Set[EntryId] =
     log.foldl(Set(), (ids, entry) => if (entry.state == state) ids.union(Set(entry.id)) else ids)
 
+  pure def idsInPlaces(d: Db): Set[ItemId] = {
+    val pendingIds = match d.pending {
+      | NothingPending => Set()
+      | GraceRunning(p) => Set(p.item.id)
+    }
+    idsOf(d.queue).union(pendingIds).union(d.finalized).union(d.snoozed.foldl(Set(), (ids, s) => ids.union(Set(s.item.id)))).union(d.dismissed)
+  }
+
   pure def updateChecks(c: Checks, newDb: Db, settings: Settings, t: Time): Checks = {
     val undone = idsInState(newDb.log, EntryUndone)
     {
+      ...c,
       settingsAtChoice: newDb.log.foldl(c.settingsAtChoice, (m, entry) =>
         if (m.keys().contains(entry.id)) m else m.put(entry.id, settings)),
       everFinalized: c.everFinalized.union(idsInState(newDb.log, EntryFinalized)),
       everUndone: c.everUndone.union(undone),
       undoneAt: undone.fold(c.undoneAt, (m, id) => if (m.keys().contains(id)) m else m.put(id, t)),
+      known: c.known.union(idsInPlaces(newDb)),
+      everSendFailed: c.everSendFailed.union(newDb.log.foldl(Set(), (ids, entry) => if (entry.reflection == SendFailed) ids.union(Set(entry.id)) else ids)),
     }
   }
 
   /// 1回のワークフローの実行。成功なら状態とイベントをまとめて保存する。失敗なら何も保存しない
-  action record(name: Workflow, result: Result[Saved, WorkflowError]): bool = {
+  action commit(name: Workflow, result: Result[Saved, WorkflowError], n: Note, nextInFlight: List[{ request: AS::ReplyRequest, answer: AS::HermesAnswer }]): bool = {
     val newDb = match result {
       | Ok(saved) => saved.db
       | Err(_) => db
@@ -173,15 +322,20 @@ module decisionQueue {
       db' = newDb,
       outbox' = outbox.concat(newEvents),
       now' = now,
+      world' = world,
+      inFlight' = nextInFlight,
       dbBefore' = db,
       outboxBefore' = outbox,
       lastRun' = match result {
         | Ok(_) => Ran(name)
         | Err(error) => Rejected(error)
       },
+      note' = n,
       checks' = updateChecks(checks, newDb, db.settings, now),
     }
   }
+
+  action record(name: Workflow, result: Result[Saved, WorkflowError]): bool = commit(name, result, NoNote, inFlight)
 
   action runChooseAction(id: ItemId, kind: ActionKind): bool =
     record(ChooseActionWf, mapErr(CA::chooseAction(db, { itemId: id, kind: kind }, now), e => ChooseActionFailed(e)))
@@ -204,17 +358,106 @@ module decisionQueue {
   action runReconnect(source: Source, reauth: RS::ReauthResult): bool =
     record(ReconnectWf, mapErr(RS::reconnectSource(db, source, reauth), e => ReconnectFailed(e)))
 
+  /// 取り込む・Linear。読めた通知に、もう知っている項目が混じっていたら補足に残す
+  action runIngestLinear(page: IL::LinearPage): bool = {
+    val overlapped = match page {
+      | Fetched(notifications) => notifications.select(n => IL::classify(n.notificationType) != Set() and isKnown(db, n.itemId)).length() > 0
+      | _ => false
+    }
+    commit(IngestLinearWf, mapErr(IL::ingestLinear(db, page), e => IngestLinearFailed(e)), if (overlapped) LinearPageOverlapped else NoNote, inFlight)
+  }
+
+  /// 取り込む・Hermes。前の完了報告・停止を解消にしたら補足に残す
+  action runIngestHermes(signal: IH::HermesSignal): bool = {
+    val superseded = match signal {
+      | WaitOpened(w) => not(isKnown(db, w.itemId)) and IH::supersededTurns(db, w).size() > 0
+      | _ => false
+    }
+    commit(IngestHermesWf, mapErr(IH::ingestHermes(db, signal), e => IngestHermesFailed(e)), if (superseded) TurnSuperseded else NoNote, inFlight)
+  }
+
+  action runPropose(id: ItemId, answer: PA::ClaudeAnswer): bool =
+    record(ProposeWf, mapErr(PA::proposeAction(db, id, answer), e => ProposeFailed(e)))
+
+  action runRemake(id: ItemId, correction: str, answer: PA::ClaudeAnswer): bool =
+    record(RemakeWf, mapErr(RP::remakeProposal(db, { itemId: id, correction: correction }, answer), e => RemakeProposalFailed(e)))
+
+  action runAccept(id: ItemId): bool =
+    record(AcceptProposalWf, mapErr(AP::acceptProposal(db, id, now), e => AcceptFailed(e)))
+
+  action runSkip(id: ItemId): bool =
+    record(SkipWf, mapErr(SK::skipItem(db, id), e => SkipFailed(e)))
+
+  pure def sourceOfEntry(log: List[LogEntry], id: EntryId): Source =
+    log.foldl(GitHub, (found, entry) => if (entry.id == id) entry.source else found)
+
+  /// Hermes に送る（外の世界への働きかけ。DB には書かない）。答えは記録するまで処理の途中に持つ
+  action sendToHermes(request: AS::ReplyRequest, mode: GatewayMode): bool = {
+    val received = hermesReceive(world, request, sourceOfEntry(db.log, request.entryId), db.resolvedWaits.contains(request.itemId), mode)
+    all {
+      db' = db,
+      outbox' = outbox,
+      now' = now,
+      world' = received.world,
+      inFlight' = [{ request: request, answer: received.answer }],
+      dbBefore' = db,
+      outboxBefore' = outbox,
+      lastRun' = ExternalCall,
+      note' = NoNote,
+      checks' = checks,
+    }
+  }
+
+  /// 各サービスに反映する（ActionFinalized が届いた、または「送れなかった」の再試行）: 送る前の判断。
+  /// 送るものがない・もう済んでいる・解消済みなら、ここで終わる（解消済みは「答えられなかった」を保存する）
+  action replySend(entryId: EntryId, mode: GatewayMode): bool = all {
+    inFlight == [],
+    match AS::decideReply(db, entryId) {
+      | Err(error) => commit(ApplyWf, Err(ApplyFailed(error)), NoNote, inFlight)
+      | Ok(decision) => match decision {
+        | NothingToSend => commit(ApplyWf, Ok({ db: db, events: [] }), NothingSentNote, inFlight)
+        | AlreadyHandled => commit(ApplyWf, Ok({ db: db, events: [] }), AlreadyHandledNote, inFlight)
+        | SkipResolved(saved) => commit(ApplyWf, Ok(saved), NotSentResolvedNote, inFlight)
+        | MustSend(request) => sendToHermes(request, mode)
+      }
+    },
+  }
+
+  /// 送った結果を記録する（1つのトランザクション）
+  action replyRecord: bool = all {
+    inFlight.length() == 1,
+    commit(ApplyWf, Ok(AS::recordReply(db, inFlight[0].request, inFlight[0].answer)), ReplyRecorded(inFlight[0].answer), []),
+  }
+
+  /// 送信と記録の間で落ちる。送った結果は記録されない（「まだ」または「送れなかった」のまま。後で送り直す）
+  action crashAfterSend: bool = all {
+    inFlight.length() == 1,
+    db' = db,
+    outbox' = outbox,
+    now' = now,
+    world' = world,
+    inFlight' = [],
+    dbBefore' = db,
+    outboxBefore' = outbox,
+    lastRun' = Crashed,
+    note' = NoNote,
+    checks' = { ...checks, crashedEntries: checks.crashedEntries.union(Set(inFlight[0].request.entryId)) },
+  }
+
   // ---------------------------------------------------------------------
   // 世界の変化（ワークフローではない）
   // ---------------------------------------------------------------------
 
-  action changeWorld(newDb: Db, newNow: Time): bool = all {
+  action changeWorld(newDb: Db, newNow: Time, newWorld: World): bool = all {
     db' = newDb,
     outbox' = outbox,
     now' = newNow,
+    world' = newWorld,
+    inFlight' = inFlight,
     dbBefore' = db,
     outboxBefore' = outbox,
     lastRun' = WorldChanged,
+    note' = NoNote,
     checks' = checks,
   }
 
@@ -224,31 +467,68 @@ module decisionQueue {
   /// 利用者が下書きを直す（キューにあり、下書きのある項目だけ）
   action editDraft(id: ItemId, text: str): bool = all {
     db.queue.select(element => element.id == id and element.draft != NoDraft).length() > 0,
-    changeWorld({ ...db, queue: updateItem(db.queue, id, element => { ...element, draft: DraftText(text) }) }, now),
+    changeWorld({ ...db, queue: updateItem(db.queue, id, element => { ...element, draft: DraftText(text) }) }, now, world),
   }
 
   /// 利用者が質問に答えを入れる（キューにある項目の、ある質問だけ）
   action answerQuestion(id: ItemId, index: int, answer: str): bool = all {
     db.queue.select(element => element.id == id and index < element.questions.length()).length() > 0,
-    changeWorld({ ...db, queue: updateItem(db.queue, id, element => { ...element, answers: element.answers.put(index, answer) }) }, now),
+    changeWorld({ ...db, queue: updateItem(db.queue, id, element => { ...element, answers: element.answers.put(index, answer) }) }, now, world),
   }
 
   /// 利用者が設定を変える（送る前の確認と、取り消しの猶予）
   action changeSettings(confirmAgent: bool, confirmHousekeeping: bool, grace: Time): bool =
-    changeWorld({ ...db, settings: { confirm: Map(AgentCategory -> confirmAgent, HousekeepingCategory -> confirmHousekeeping), grace: grace } }, now)
+    changeWorld({ ...db, settings: { ...db.settings, confirm: Map(AgentCategory -> confirmAgent, HousekeepingCategory -> confirmHousekeeping), grace: grace } }, now, world)
+
+  /// 利用者が提案を作るモデルを変える（ワークフローではない。作ってある提案は作り直さない）
+  action changeModel(model: ModelId): bool = changeWorld({ ...db, settings: { ...db.settings, model: model } }, now, world)
 
   /// 時計が進む
-  action advanceClock(seconds: Time): bool = changeWorld(db, now + seconds)
+  action advanceClock(seconds: Time): bool = changeWorld(db, now + seconds, world)
 
   /// ソースの認証が切れる
-  action sourceBreaks(source: Source): bool = changeWorld({ ...db, sources: db.sources.set(source, NeedsReauth) }, now)
+  action sourceBreaks(source: Source): bool = changeWorld({ ...db, sources: db.sources.set(source, NeedsReauth) }, now, world)
 
-  action step = any {
+  /// Linear に次の通知が出る
+  action linearPublishes: bool = all {
+    world.linearPublished < LINEAR_NOTIFICATIONS.length(),
+    changeWorld(db, now, { ...world, linearPublished: world.linearPublished + 1 }),
+  }
+
+  /// Hermes に待ちができる
+  action hermesRaises(id: ItemId): bool = all {
+    HERMES_WAIT_IDS.contains(id),
+    not(world.hermesRaised.contains(id)),
+    changeWorld(db, now, { ...world, hermesRaised: world.hermesRaised.union(Set(id)), hermesOpen: world.hermesOpen.union(Set(id)) }),
+  }
+
+  /// ターミナルで答える（承認・質問に答えた、次の指示を出した）。Hermes の待ちは閉じる
+  action terminalAnswers(id: ItemId): bool = all {
+    world.hermesOpen.contains(id),
+    changeWorld(db, now, { ...world, hermesOpen: world.hermesOpen.exclude(Set(id)) }),
+  }
+
+  pure def finalizedEntryIds(events: List[QueueEvent]): Set[EntryId] =
+    events.foldl(Set(), (ids, event) => match event {
+      | ActionFinalized(f) => ids.union(Set(f.entryId))
+      | _ => ids
+    })
+
+  /// 取り直しで分かる、今開いている承認と質問
+  def openApprovalsAndQuestions: Set[ItemId] =
+    world.hermesOpen.filter(id => Set(Permission, Clarify).contains(sampleItem(id).kind))
+
+  // 1歩の選び方: まず5つの組から1つ（組の中が全部選べなければ別の組）、次に組の中から1つを選ぶ。
+  // 組に分けたのは、検査が深い流れ（取り込み → 提案 → 承認 → 確定 → 返事）まで届くようにするため。どの遷移も、
+  // その状態で本当に起きうるものだけ（新しい振る舞いは足していない）
+
+  /// キューのコマンドと、利用者・時計の世界の変化（合意済みの範囲）
+  action queueStep = any {
     { nondet id = ITEM_IDS.oneOf()
       nondet kind = ALL_KINDS.oneOf()
       runChooseAction(id, kind) },
-    // 選べる操作から選ぶ（検査が確定まで届きやすいように）
-    { nondet id = ITEM_IDS.oneOf()
+    // キューにある項目の、選べる操作から選ぶ（検査が確定まで届きやすいように）
+    { nondet id = idsOf(db.queue).oneOf()
       nondet kind = actionsFor(sampleItem(id).kind).oneOf()
       runChooseAction(id, kind) },
     { nondet id = ITEM_IDS.oneOf()
@@ -262,10 +542,10 @@ module decisionQueue {
     { nondet source = ALL_SOURCES.oneOf()
       nondet reauth = Set(RS::ReauthSucceeded, RS::ReauthRejected).oneOf()
       runReconnect(source, reauth) },
-    { nondet id = ITEM_IDS.oneOf()
+    { nondet id = idsOf(db.queue.select(element => element.draft != NoDraft)).oneOf()
       nondet text = DRAFT_TEXTS.oneOf()
       editDraft(id, text) },
-    { nondet id = ITEM_IDS.oneOf()
+    { nondet id = idsOf(db.queue.select(element => element.questions != [])).oneOf()
       nondet index = 0.to(2).oneOf()
       nondet answer = ANSWER_TEXTS.oneOf()
       answerQuestion(id, index, answer) },
@@ -279,12 +559,111 @@ module decisionQueue {
       sourceBreaks(source) },
   }
 
+  /// 取り込み（Linear と Hermes）と、その外の世界の変化
+  action intakeStep = any {
+    // 取り込む・Linear: カーソルの次（または1つ前から。ページの重なり）から、出ている通知のどこかまで
+    { nondet fromSeq = Set(db.linearCursor, db.linearCursor + 1).oneOf()
+      nondet toSeq = db.linearCursor.to(if (world.linearPublished > db.linearCursor) world.linearPublished else db.linearCursor).oneOf()
+      nondet page = Set(IL::Fetched(pageOf(fromSeq, toSeq)), IL::Unauthorized, IL::Unreachable).oneOf()
+      runIngestLinear(page) },
+    linearPublishes,
+    all { db.sources.get(Linear) == NeedsReauth, runReconnect(Linear, RS::ReauthSucceeded) },
+    // 取り込む・Hermes: 待ちが始まった（何度でも）、解消された（何度でも）、取り直し
+    { nondet id = world.hermesRaised.oneOf()
+      runIngestHermes(IH::WaitOpened(hermesWait(id))) },
+    { nondet id = world.hermesRaised.exclude(world.hermesOpen).oneOf()
+      runIngestHermes(IH::WaitSettled(id)) },
+    runIngestHermes(IH::OpenWaitsListed(openApprovalsAndQuestions)),
+    { nondet id = HERMES_WAIT_IDS.oneOf()
+      hermesRaises(id) },
+    { nondet id = world.hermesOpen.oneOf()
+      terminalAnswers(id) },
+  }
+
+  /// 提案（作る・作り直す・承認する）と後回し、モデルの設定
+  action proposalStep = any {
+    // 提案を作る: どんな答えでも / 項目に合う答え
+    { nondet id = ITEM_IDS.oneOf()
+      nondet answer = CLAUDE_ANSWERS.oneOf()
+      runPropose(id, answer) },
+    { nondet id = idsOf(db.queue).oneOf()
+      nondet answer = goodSuggestions(sampleItem(id)).oneOf()
+      runPropose(id, answer) },
+    // 提案を作り直す
+    { nondet id = idsOf(db.queue).oneOf()
+      nondet correction = CORRECTION_TEXTS.oneOf()
+      nondet answer = CLAUDE_ANSWERS.union(goodSuggestions(sampleItem(id))).oneOf()
+      runRemake(id, correction, answer) },
+    { nondet id = ITEM_IDS.oneOf()
+      runAccept(id) },
+    { nondet id = idsOf(db.queue).oneOf()
+      runAccept(id) },
+    { nondet id = ITEM_IDS.oneOf()
+      runSkip(id) },
+    { nondet model = MODELS.oneOf()
+      changeModel(model) },
+  }
+
+  /// Hermes の待ちを片付ける流れ（上の組と同じ遷移を、Hermes の項目に絞ったもの）
+  action hermesPathStep = any {
+    { nondet id = HERMES_WAIT_IDS.oneOf()
+      hermesRaises(id) },
+    { nondet id = world.hermesRaised.filter(id => not(isKnown(db, id))).oneOf()
+      runIngestHermes(IH::WaitOpened(hermesWait(id))) },
+    { nondet id = idsOf(db.queue).filter(id => proposalOf(db, id) == NoProposal).oneOf()
+      nondet answer = goodSuggestions(sampleItem(id)).oneOf()
+      runPropose(id, answer) },
+    { nondet id = idsOf(db.queue).filter(id => match proposalOf(db, id) { | Proposed(_) => true | _ => false }).oneOf()
+      runAccept(id) },
+    { nondet id = idsOf(db.queue).filter(id => sampleItem(id).source == Hermes).oneOf()
+      nondet kind = actionsFor(sampleItem(id).kind).oneOf()
+      runChooseAction(id, kind) },
+    { nondet id = idsOf(db.queue).filter(id => Set(TurnEnded, AgentStopped).contains(sampleItem(id).kind)).oneOf()
+      nondet text = Set("  ", "draft-b").oneOf()
+      editDraft(id, text) },
+    advanceToGraceEnd,
+    runFinalize,
+  }
+
+  /// 各サービスに反映する（ActionFinalized が何度でも届く。再試行も同じ）と、送信と記録の間で落ちる
+  action replyStep = any {
+    { nondet entryId = finalizedEntryIds(outbox).oneOf()
+      nondet mode = Set(GatewayUp, GatewayDown, ResponseLost).oneOf()
+      replySend(entryId, mode) },
+    { nondet entryId = unsettledHermesEntries.oneOf()
+      nondet mode = Set(GatewayUp, GatewayDown, ResponseLost).oneOf()
+      replySend(entryId, mode) },
+    replyRecord,
+    crashAfterSend,
+  }
+
+  // Hermes の流れと返事の組は、深い流れに届きやすいよう2回ずつ並べた（重みが2倍になる）
+  action step = any { queueStep, intakeStep, proposalStep, hermesPathStep, hermesPathStep, replyStep, replyStep }
+
+  /// 時計が猶予の終わりまで進む（猶予中の操作があるときだけ）
+  action advanceToGraceEnd: bool = {
+    val ends = match db.pending {
+      | NothingPending => now
+      | GraceRunning(p) => p.endsAt
+    }
+    all { ends > now, changeWorld(db, ends, world) }
+  }
+
+  /// Hermes の確定した記録で、まだ「届いた」「答えられなかった」になっていないもの
+  def unsettledHermesEntries: Set[EntryId] =
+    db.log.foldl(Set(), (ids, entry) =>
+      if (entry.source == Hermes and entry.state == EntryFinalized and not(Set(Reflected, NotAnswerable).contains(entry.reflection)))
+        ids.union(Set(entry.id)) else ids)
+
   // =====================================================================
   // 守る性質（invariant）
   // =====================================================================
 
   pure def allEntries(log: List[LogEntry], p: LogEntry => bool): bool =
     log.foldl(true, (ok, entry) => ok and p(entry))
+
+  pure def anyEntry(log: List[LogEntry], p: LogEntry => bool): bool =
+    log.foldl(false, (found, entry) => found or p(entry))
 
   pure def kindOf(operation: Operation): Set[ActionKind] =
     match operation {
@@ -311,7 +690,7 @@ module decisionQueue {
       }
     })
 
-  /// 破壊的な許可（許可・このセッションでは常に許可）は、設定に関係なく確認を通る
+  /// 破壊的な許可（許可・このセッションでは常に許可）は、設定に関係なく、AI の提案から始めても確認を通る
   invariant destructiveAllowAlwaysConfirmed =
     allEntries(db.log, entry =>
       (sampleItem(entry.itemId).destructive and kindOf(entry.operation).exists(k => k == Allow or k == AllowForSession))
@@ -332,19 +711,11 @@ module decisionQueue {
     }
   }
 
-  pure def placesOf(d: Db, id: ItemId): int = {
-    val inQueue = d.queue.select(element => element.id == id).length()
-    val inPending = match d.pending {
-      | NothingPending => 0
-      | GraceRunning(p) => if (p.item.id == id) 1 else 0
-    }
-    val inFinalized = if (d.finalized.contains(id)) 1 else 0
-    val inSnoozed = d.snoozed.select(s => s.item.id == id).length()
-    inQueue + inPending + inFinalized + inSnoozed
+  /// 項目は、キュー・猶予中・確定済み・スヌーズ中・解消済みのどれか1か所にだけある（消えない。取り込みで二重にならない）
+  invariant everyItemInExactlyOnePlace = and {
+    ITEM_IDS.forall(id => placesOf(db, id) <= 1),
+    checks.known.forall(id => placesOf(db, id) == 1),
   }
-
-  /// 項目は、キュー・猶予中・確定済み・スヌーズ中のどれか1か所にだけある（消えない、二重にならない）
-  invariant everyItemInExactlyOnePlace = ITEM_IDS.forall(id => placesOf(db, id) == 1)
 
   pure def stateOf(log: List[LogEntry], id: EntryId): Set[EntryState] =
     log.foldl(Set(), (states, entry) => if (entry.id == id) states.union(Set(entry.state)) else states)
@@ -361,34 +732,117 @@ module decisionQueue {
     allEntries(db.log, entry =>
       checks.undoneAt.keys().contains(entry.id) implies checks.undoneAt.get(entry.id) < entry.endsAt)
 
-  /// エージェントへの回答は、選択肢のある質問すべてに答えたときだけ
+  /// エージェントへの回答は、選択肢のある質問すべてに答えたときだけ（AI の提案の回答も同じ）
   invariant answersOnlyWhenAllChoicesAnswered =
     allEntries(db.log, entry => kindOf(entry.operation).contains(AnswerAgent) implies match contentOf(entry.operation) {
       | AgentAnswers(answers) => {
         val questions = sampleItem(entry.itemId).questions
         questions.indices().forall(i => questions[i] == ChoiceQuestion implies answers.keys().contains(i))
       }
-      | ReplyBody(_) => false
-      | NoContent => false
+      | _ => false
     })
 
-  /// 返信の送信は、下書きが空でないときだけ
+  /// 返信の送信とエージェントへの次の指示は、文面が空でないときだけ
   invariant repliesAreNeverBlank =
-    allEntries(db.log, entry => kindOf(entry.operation).contains(SendReply) implies match contentOf(entry.operation) {
-      | ReplyBody(text) => not(isBlank(text))
-      | AgentAnswers(_) => false
-      | NoContent => false
+    allEntries(db.log, entry => and {
+      kindOf(entry.operation).contains(SendReply) implies match contentOf(entry.operation) {
+        | ReplyBody(text) => not(isBlank(text))
+        | _ => false
+      },
+      kindOf(entry.operation).contains(SendInstruction) implies match contentOf(entry.operation) {
+        | Instruction(text) => not(isBlank(text))
+        | _ => false
+      },
     })
 
-  /// 確認を通った操作の中身（返信の本文、回答）は、確認ダイアログで見せた中身と同じ
+  /// 確認を通った操作の中身（返信の本文、回答、指示）は、確認ダイアログで見せた中身と同じ
   invariant confirmedContentIsWhatWasShown =
     allEntries(db.log, entry => match entry.confirmation {
       | ConfirmedInDialog(shown) => contentOf(entry.operation) == shown
       | NoDialogNeeded => true
     })
 
-  /// 監査ログは「外部に反映した」と記録しない（反映は各サービスに反映する、の仕事。今回は反映しない）
-  invariant auditNeverClaimsReflected = allEntries(db.log, entry => entry.reflection == NotReflected)
+  /// 「届いた」は、Hermes が返事を受け付けた後にだけ記録する（受け付けられた返事のない記録は「届いた」にならない）
+  invariant reflectedOnlyAfterDelivery =
+    allEntries(db.log, entry => entry.reflection == Reflected implies world.effects.select(e => e.entryId == entry.id).length() > 0)
+
+  /// 外部へ送るのは Hermes への返事だけ。Linear にも、ほかのソースにも何も送らない
+  invariant nothingIsSentExceptToHermes = world.sendCalls.select(c => c.source != Hermes).length() == 0
+
+  /// Hermes への返事は、確定した記録1件につき高々1回届く（送り直しても、記録の前に落ちても二重にならない）
+  invariant hermesGetsAtMostOneReplyPerEntry =
+    world.effects.foldl(true, (ok, e) => ok and world.effects.select(x => x.entryId == e.entryId).length() == 1)
+
+  /// kuvert が解消を知っている Hermes の待ちには、返事を送らない
+  invariant noReplyToResolvedWait = world.sendCalls.select(c => c.resolvedAtSend).length() == 0
+
+  /// 解消された待ちは、キューにもスヌーズ中にも確認ダイアログにもない
+  invariant resolvedWaitsLeaveTheQueue =
+    db.resolvedWaits.forall(id => and {
+      indexOf(db.queue, id) < 0,
+      db.snoozed.select(s => s.item.id == id).length() == 0,
+      match db.awaiting {
+        | Showing(preview) => preview.item.id != id
+        | NoDialog => true
+      },
+    })
+
+  /// Linear の読み取りのカーソルは、取り込んでいない通知を飛ばさない（カーソルまでの取り込む通知は、どれも項目になっている）
+  invariant noLostLinearNotifications =
+    LINEAR_NOTIFICATIONS.indices().forall(i => {
+      val n = LINEAR_NOTIFICATIONS[i]
+      (n.seq <= db.linearCursor and IL::classify(n.notificationType) != Set()) implies isKnown(db, n.itemId)
+    })
+
+  /// AI の提案は、項目の種類の表にある操作と、その操作に合う中身だけ
+  invariant proposalsComeFromItemKind =
+    db.proposals.keys().forall(id => match db.proposals.get(id) {
+      | Proposed(p) => actionsFor(sampleItem(id).kind).contains(p.kind) and contentFits(sampleItem(id), p.kind, p.content)
+      | NoProposal => true
+      | ProposalFailed(_) => true
+    })
+
+  /// 提案を作る・作り直すは、提案のほかは何も変えない（承認なしに、猶予にも確定にも監査ログにも進まない）
+  invariant proposalsNeverActOnTheirOwn =
+    Set(Ran(ProposeWf), Ran(RemakeWf)).contains(lastRun) implies and {
+      { ...db, proposals: dbBefore.proposals } == dbBefore,
+      outbox == outboxBefore,
+    }
+
+  /// 提案を承認して始めた操作（確認ダイアログも含む）は、承認した提案の操作と中身のまま
+  invariant acceptedProposalIsWhatWasProposed = and {
+    allEntries(db.log, entry => match entry.basis {
+      | ByProposal(p) => entry.operation == Act({ kind: p.kind, content: p.content })
+      | ByHand => true
+    }),
+    match db.awaiting {
+      | Showing(preview) => match preview.basis {
+        | ByProposal(p) => preview.kind == p.kind and preview.content == p.content
+        | ByHand => true
+      }
+      | NoDialog => true
+    },
+  }
+
+  /// 作り直した提案は、空でない直しの文章から作った（最初の提案は直しなし）
+  invariant remakeNeedsCorrection =
+    db.proposals.keys().forall(id => match db.proposals.get(id) {
+      | Proposed(p) => match p.correction {
+        | NoCorrection => p.revision == 0
+        | CorrectionText(text) => p.revision > 0 and not(isBlank(text))
+      }
+      | NoProposal => true
+      | ProposalFailed(_) => true
+    })
+
+  /// 後回しは、キューの並びのほかは何も変えない（何も実行せず、記録も送信もしない）
+  invariant skipChangesOnlyOrder =
+    lastRun == Ran(SkipWf) implies and {
+      { ...db, queue: dbBefore.queue } == dbBefore,
+      outbox == outboxBefore,
+      db.queue.length() == dbBefore.queue.length(),
+      idsOf(db.queue) == idsOf(dbBefore.queue),
+    }
 
   /// どのワークフローも、失敗したら何も保存せず、イベントも出さない
   invariant failureSavesNothing =
@@ -396,13 +850,15 @@ module decisionQueue {
       | Rejected(_) => db == dbBefore and outbox == outboxBefore
       | Ran(_) => true
       | WorldChanged => true
+      | ExternalCall => true
+      | Crashed => true
       | NotRunYet => true
     }
 
   pure def finalizedEventsFor(events: List[QueueEvent], id: EntryId): int =
     events.select(event => match event {
       | ActionFinalized(f) => f.entryId == id
-      | SourceReconnected(_) => false
+      | _ => false
     }).length()
 
   /// 「操作が確定した」は確定した記録ごとに1つだけ。猶予中・取り消した操作には出さない
@@ -410,7 +866,7 @@ module decisionQueue {
     allEntries(db.log, entry =>
       finalizedEventsFor(outbox, entry.id) == (if (entry.state == EntryFinalized) 1 else 0))
 
-  /// 選んだ操作は、項目の種類で決まる表にあるものだけ（通知の本文の中身では増えない）
+  /// 選んだ操作は、項目の種類で決まる表にあるものだけ（通知の本文の中身でも、AI の提案でも増えない）
   invariant actionsComeFromItemKind =
     allEntries(db.log, entry => match entry.operation {
       | Act(a) => actionsFor(sampleItem(entry.itemId).kind).contains(a.kind)
@@ -424,8 +880,20 @@ module decisionQueue {
   pure def countFinalizedEvents(events: List[QueueEvent]): int =
     events.select(event => match event {
       | ActionFinalized(_) => true
-      | SourceReconnected(_) => false
+      | _ => false
     }).length()
+
+  pure def isByProposal(basis: Basis): bool =
+    match basis {
+      | ByProposal(_) => true
+      | ByHand => false
+    }
+
+  pure def isFailedProposal(state: ProposalState): bool =
+    match state {
+      | ProposalFailed(_) => true
+      | _ => false
+    }
 
   /// 猶予が切れて確定に届く
   observation finalizedAfterGrace = lastRun == Ran(FinalizeWf)
@@ -455,12 +923,95 @@ module decisionQueue {
   observation reconnected = lastRun == Ran(ReconnectWf)
   observation rejectedNotOffered = lastRun == Rejected(ChooseActionFailed(CA::ActionNotOffered))
   observation rejectedBlankReply = lastRun == Rejected(ChooseActionFailed(CA::BlankReply))
+  observation rejectedBlankInstruction = lastRun == Rejected(ChooseActionFailed(CA::BlankInstruction))
   observation rejectedUnanswered = lastRun == Rejected(ChooseActionFailed(CA::UnansweredQuestions))
   observation rejectedDialogOpen = lastRun == Rejected(ChooseActionFailed(CA::ConfirmationOpen))
   observation rejectedGraceExpired = lastRun == Rejected(UndoFailed(UP::GraceExpired))
   observation rejectedNothingToUndo = lastRun == Rejected(UndoFailed(UP::NothingToUndo))
   observation rejectedNotSnoozable = lastRun == Rejected(SnoozeItemFailed(SI::NotSnoozable))
   observation rejectedReauth = lastRun == Rejected(ReconnectFailed(RS::ReauthFailed))
+
+  // --- 取り込み ---
+  /// Linear の通知が項目になる
+  observation linearIngested = lastRun == Ran(IngestLinearWf) and db.queue.length() > dbBefore.queue.length()
+  /// Linear のページの重なり（もう取り込んだ通知）を捨てる
+  observation linearOverlapDropped = note == LinearPageOverlapped
+  /// Linear の認証が切れていたら、再認証が必要にして読み取りを止める
+  observation linearLostAuth = and {
+    lastRun == Ran(IngestLinearWf),
+    db.sources.get(Linear) == NeedsReauth,
+    dbBefore.sources.get(Linear) == Connected,
+  }
+  observation rejectedLinearNotConnected = lastRun == Rejected(IngestLinearFailed(IL::LinearNotConnected))
+  /// Hermes の待ちが項目になる
+  observation hermesIngested = lastRun == Ran(IngestHermesWf) and db.queue.length() > dbBefore.queue.length()
+  /// 同じ待ちの知らせ（webhook の再送・取り直し）を捨てる
+  observation duplicateWaitDropped = lastRun == Rejected(IngestHermesFailed(IH::AlreadyKnown))
+  /// Hermes 側で解消された待ちを、キューから外す
+  observation resolvedElsewhere = lastRun == Ran(IngestHermesWf) and db.dismissed.size() > dbBefore.dismissed.size()
+  /// 同じセッションの新しい待ちで、前の完了報告・停止を解消にする
+  observation turnSuperseded = note == TurnSuperseded
+
+  // --- 提案 ---
+  /// 取り込み → 提案 → 承認 → Hermes に返事が届く
+  observation proposedAcceptedAndDelivered =
+    anyEntry(db.log, entry => entry.source == Hermes and entry.reflection == Reflected and isByProposal(entry.basis))
+  /// 提案を作れなかった項目を、手で処理して確定する
+  observation proposalFailedHandledByHand =
+    anyEntry(db.log, entry => entry.state == EntryFinalized and entry.basis == ByHand and isFailedProposal(proposalOf(db, entry.itemId)))
+  /// 表にない操作・合わない中身・形の崩れた応答を捨てる
+  pure def newFailures(before: Db, after: Db): Set[ProposalFailure] =
+    after.proposals.keys().fold(Set(), (found, id) => match after.proposals.get(id) {
+      | ProposalFailed(f) => if (proposalOf(before, id) != ProposalFailed(f)) found.union(Set(f)) else found
+      | _ => found
+    })
+  observation proposalDiscarded =
+    lastRun == Ran(ProposeWf) and newFailures(dbBefore, db).exists(f => Set(ActionNotInTable, ContentInvalid, MalformedAnswer).contains(f))
+  /// Claude を呼べなかった（提案なしで手で処理する）
+  observation proposalCallFailed = lastRun == Ran(ProposeWf) and newFailures(dbBefore, db).contains(CallFailed)
+  /// 作り直す
+  observation proposalRemade = lastRun == Ran(RemakeWf)
+  observation rejectedBlankCorrection = lastRun == Rejected(RemakeProposalFailed(RP::BlankCorrection))
+  /// 作り直しに失敗しても、前の提案が残る
+  observation remakeFailedKeptPrevious = match lastRun {
+    | Rejected(error) => match error {
+      | RemakeProposalFailed(remakeError) => match remakeError {
+        | RemakeFailed(_) => db.proposals.keys().exists(id => match db.proposals.get(id) {
+          | Proposed(_) => true
+          | _ => false
+        })
+        | _ => false
+      }
+      | _ => false
+    }
+    | _ => false
+  }
+  /// AI が破壊的な許可を提案しても、承認すると確認ダイアログが開く
+  observation destructiveProposalAsked = lastRun == Ran(AcceptProposalWf) and match db.awaiting {
+    | Showing(preview) => preview.item.destructive and isByProposal(preview.basis)
+    | NoDialog => false
+  }
+  /// 後回しにする
+  observation skipped = lastRun == Ran(SkipWf)
+
+  // --- Hermes への返事 ---
+  /// Hermes 以外の確定（Linear の完了など）は、何も送らずに終える
+  observation nothingSentForLocalOnly = note == NothingSentNote
+  /// 重複して届いた ActionFinalized を捨てる
+  observation duplicateFinalizedIgnored = note == AlreadyHandledNote
+  /// 解消済みの待ちには送らない
+  observation notSentBecauseResolved = note == NotSentResolvedNote
+  /// Hermes 側で先に答えられていた（already_resolved）
+  observation hermesSaidAlreadyResolved = note == ReplyRecorded(AS::HermesAlreadyResolved)
+  /// 送れなかった → 送り直して届く
+  observation sendFailedThenDelivered =
+    anyEntry(db.log, entry => entry.reflection == Reflected and checks.everSendFailed.contains(entry.id))
+  /// 送信と記録の間で落ちた後に送り直して、届いた（二重にならない）
+  observation crashedThenResolved =
+    anyEntry(db.log, entry => checks.crashedEntries.contains(entry.id) and Set(Reflected, NotAnswerable).contains(entry.reflection))
+  /// 次の指示が届く
+  observation instructionDelivered =
+    anyEntry(db.log, entry => kindOf(entry.operation).contains(SendInstruction) and entry.reflection == Reflected)
 
   // =====================================================================
   // シナリオ（run）。同じ場合を単体テストにも書く
@@ -472,12 +1023,12 @@ module decisionQueue {
       | GraceRunning(p) => Set(p.operation)
     }
 
-  /// 返信は、プレビュー → 確認 → 猶予 → 確定の順に進み、確定で「操作が確定した」を1つ出す。監査ログは反映したと書かない
+  /// 返信は、プレビュー → 確認 → 猶予 → 確定の順に進み、確定で「操作が確定した」を1つ出す。Slack には何も送らない
   run replyGoesThroughPreviewGraceAndFinalizeTest =
     init
       .then(runChooseAction("sl-release", SendReply))
       .expect(and {
-        db.awaiting == Showing({ item: THREAD, kind: SendReply, content: ReplyBody("draft-a") }),
+        db.awaiting == Showing({ item: THREAD, kind: SendReply, content: ReplyBody("draft-a"), basis: ByHand }),
         db.queue == ALL_ITEMS,
         db.log == [],
       })
@@ -499,6 +1050,8 @@ module decisionQueue {
         db.log[0].reflection == NotReflected,
         db.log[0].at == 0,
       })
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == NothingSentNote, world.sendCalls == [], db.log[0].reflection == NotReflected })
 
   /// 確認でやめたら、項目はキューに残り、何も記録しない
   run cancelKeepsItemInQueueTest =
@@ -526,6 +1079,7 @@ module decisionQueue {
         lastRun == Ran(ChooseActionWf),
         pendingOperation(db) == Set(Act({ kind: AnswerAgent, content: AgentAnswers(Map(0 -> "choice-1", 1 -> "choice-2")) })),
         db.log[0].confirmation == NoDialogNeeded,
+        db.log[0].basis == ByHand,
       })
 
   /// エージェントへの回答の確認を切っていても、破壊的な許可は確認ダイアログを開く
@@ -533,7 +1087,7 @@ module decisionQueue {
     init
       .then(runChooseAction("cc-migrate", Allow))
       .expect(and {
-        db.awaiting == Showing({ item: PERMISSION, kind: Allow, content: NoContent }),
+        db.awaiting == Showing({ item: PERMISSION, kind: Allow, content: NoContent, basis: ByHand }),
         db.pending == NothingPending,
       })
 
@@ -548,7 +1102,7 @@ module decisionQueue {
     init
       .then(changeSettings(false, true, 10))
       .then(runChooseAction("sl-release", MarkDone))
-      .expect(db.awaiting == Showing({ item: THREAD, kind: MarkDone, content: NoContent }))
+      .expect(db.awaiting == Showing({ item: THREAD, kind: MarkDone, content: NoContent, basis: ByHand }))
 
   /// 確認ダイアログを開いている間は、別の操作を選べない
   run dialogBlocksOtherActionsTest =
@@ -655,5 +1209,288 @@ module decisionQueue {
         db.finalized == Set("gm-billing", "sl-release", "cc-migrate"),
         countFinalizedEvents(outbox) == 3,
         pendingOperation(db) == Set(SnoozeUntil({ option: TomorrowMorning, until: 64800 })),
+      })
+
+  // --- 取り込み・提案・後回し・Hermes への返事 ---
+
+  pure val ANSWER_PROPOSAL: Proposal = { kind: AnswerAgent, content: ANSWERS_FULL, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection }
+
+  /// 質問の待ちに AI が回答を提案し、そのまま承認すると、猶予の後に Hermes へ1回届く。「届いた」は受け付けられた後に記録する
+  run clarifyProposalIsAcceptedAndDeliveredTest =
+    init
+      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: ANSWERS_FULL })))
+      .expect(and {
+        proposalOf(db, "hm-db") == Proposed(ANSWER_PROPOSAL),
+        db.queue == ALL_ITEMS,
+        db.log == [],
+        outbox == [],
+      })
+      .then(runAccept("hm-db"))
+      .expect(and {
+        db.awaiting == NoDialog,
+        pendingOperation(db) == Set(Act({ kind: AnswerAgent, content: ANSWERS_FULL })),
+        db.log[0].basis == ByProposal(ANSWER_PROPOSAL),
+      })
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .expect(and {
+        inFlight.length() == 1,
+        world.effects == [{ itemId: "hm-db", entryId: 0, key: 0 }],
+        db.log[0].reflection == NotReflected,
+      })
+      .then(replyRecord)
+      .expect(and { db.log[0].reflection == Reflected, inFlight == [], world.hermesOpen == Set() })
+      // 同じ ActionFinalized がもう一度届いても、送らない
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == AlreadyHandledNote, world.effects.length() == 1, world.sendCalls.length() == 1 })
+
+  /// Hermes の承認の待ちを取り込み（同じ webhook の2回目は捨てる）、AI が許可を提案しても、承認すると確認ダイアログが開く
+  run approvalProposalStillAsksTest =
+    init
+      .then(hermesRaises("hm-approve"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .expect(and { db.queue == ALL_ITEMS.append(APPROVAL), outbox == [ItemIngested("hm-approve")], APPROVAL.destructive })
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .expect(and { lastRun == Rejected(IngestHermesFailed(IH::AlreadyKnown)), db == dbBefore, outbox == outboxBefore })
+      .then(runPropose("hm-approve", PA::ClaudeSuggests({ kind: Allow, content: NoContent })))
+      .then(runAccept("hm-approve"))
+      .expect(and {
+        db.awaiting == Showing({ item: APPROVAL, kind: Allow, content: NoContent,
+          basis: ByProposal({ kind: Allow, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection }) }),
+        db.pending == NothingPending,
+      })
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(replyRecord)
+      .expect(and {
+        db.log[0].confirmation == ConfirmedInDialog(NoContent),
+        db.log[0].reflection == Reflected,
+        world.sendCalls == [{ entryId: 0, source: Hermes, resolvedAtSend: false }],
+      })
+
+  /// 提案を作れなければ、その理由を保存し、項目は手で処理できる（承認する提案はない）
+  run proposalFailureLeavesItemForHandTest =
+    init
+      .then(runPropose("sl-release", PA::ClaudeUnavailable))
+      .expect(and { proposalOf(db, "sl-release") == ProposalFailed(CallFailed), db.queue == ALL_ITEMS, db.log == [] })
+      .then(runAccept("sl-release"))
+      .expect(and { lastRun == Rejected(AcceptFailed(AP::NoProposalToAccept)), db == dbBefore })
+      .then(runChooseAction("sl-release", MarkDone))
+      .expect(and { lastRun == Ran(ChooseActionWf), db.log[0].basis == ByHand })
+
+  /// 表にない操作、操作に合わない中身、形の崩れた応答は捨てる。作れなかった項目は、もう一度頼める。提案があれば作り直しで
+  run unusableProposalsAreDiscardedTest =
+    init
+      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: Merge, content: NoContent })))
+      .expect(proposalOf(db, "gm-billing") == ProposalFailed(ActionNotInTable))
+      .then(runPropose("sl-release", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("  ") })))
+      .expect(proposalOf(db, "sl-release") == ProposalFailed(ContentInvalid))
+      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: AgentAnswers(Map(0 -> "choice-1")) })))
+      .expect(proposalOf(db, "hm-db") == ProposalFailed(ContentInvalid))
+      .then(runPropose("cc-migrate", PA::ClaudeGarbled))
+      .expect(proposalOf(db, "cc-migrate") == ProposalFailed(MalformedAnswer))
+      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: ArchiveAll, content: NoContent })))
+      .expect(proposalOf(db, "gm-billing") == Proposed({ kind: ArchiveAll, content: NoContent, model: DEFAULT_MODEL, revision: 0, correction: NoCorrection }))
+      .then(runPropose("gm-billing", PA::ClaudeSuggests({ kind: ArchiveAll, content: NoContent })))
+      .expect(and { lastRun == Rejected(ProposeFailed(PA::AlreadyProposed)), db == dbBefore })
+
+  /// 作り直しは直しの文章が要る。失敗しても前の提案が残る。作り直した提案が前の提案を置き換え、承認すると見せるのは新しい本文
+  run remakeNeedsCorrectionAndReplacesTest =
+    init
+      .then(runPropose("sl-release", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("ai-reply") })))
+      .then(runRemake("sl-release", "  ", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("draft-b") })))
+      .expect(and { lastRun == Rejected(RemakeProposalFailed(RP::BlankCorrection)), db == dbBefore })
+      .then(runRemake("sl-release", "shorter", PA::ClaudeUnavailable))
+      .expect(and { lastRun == Rejected(RemakeProposalFailed(RP::RemakeFailed(CallFailed))), db == dbBefore })
+      .then(changeModel("claude-other"))
+      .then(runRemake("sl-release", "shorter", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("draft-b") })))
+      .expect(proposalOf(db, "sl-release") == Proposed({
+        kind: SendReply, content: ReplyBody("draft-b"), model: "claude-other", revision: 1, correction: CorrectionText("shorter"),
+      }))
+      .then(runAccept("sl-release"))
+      .expect(db.awaiting == Showing({ item: THREAD, kind: SendReply, content: ReplyBody("draft-b"),
+        basis: ByProposal({ kind: SendReply, content: ReplyBody("draft-b"), model: "claude-other", revision: 1, correction: CorrectionText("shorter") }) }))
+
+  /// 後回しにすると、項目はキューの最後に回り、ほかは何も変わらない（猶予中の操作も確定しない）。確認ダイアログを開いている間はできない
+  run skipMovesItemToTheEndTest =
+    init
+      .then(runChooseAction("gm-billing", ArchiveAll))
+      .then(runSkip("cc-migrate"))
+      .expect(and {
+        db.queue == [THREAD, CLARIFY, { ...PERMISSION, skipped: true }],
+        pendingOperation(db) == Set(Act({ kind: ArchiveAll, content: NoContent })),
+        db.log.length() == 1,
+        db.log[0].state == EntryPending,
+        outbox == [],
+      })
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runSkip("gm-billing"))
+      .expect(and { lastRun == Rejected(SkipFailed(SK::SkipDialogOpen)), db == dbBefore })
+
+  /// Linear は再接続してから読む。重なったページの通知とリアクションは足さない。完了しても Linear には何も送らない。
+  /// 認証が切れたら再認証が必要にして、読み取りを止める
+  run linearIsReadButNeverWrittenTest =
+    init
+      .then(runIngestLinear(IL::Fetched([])))
+      .expect(lastRun == Rejected(IngestLinearFailed(IL::LinearNotConnected)))
+      .then(runReconnect(Linear, RS::ReauthSucceeded))
+      .then(linearPublishes)
+      .then(linearPublishes)
+      .then(linearPublishes)
+      .then(runIngestLinear(IL::Fetched(pageOf(1, 3))))
+      .expect(and {
+        db.queue == ALL_ITEMS.concat([LN_214, LN_215]),
+        db.linearCursor == 3,
+        outbox == [SourceReconnected(Linear), ItemIngested("ln-214"), ItemIngested("ln-215")],
+      })
+      .then(runIngestLinear(IL::Fetched(pageOf(2, 3))))
+      .expect(and { note == LinearPageOverlapped, db == dbBefore, outbox == outboxBefore })
+      .then(runChooseAction("ln-214", MarkDone))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == NothingSentNote, world.sendCalls == [], db.log[0].reflection == NotReflected })
+      .then(runIngestLinear(IL::Unauthorized))
+      .expect(db.sources.get(Linear) == NeedsReauth)
+      .then(runIngestLinear(IL::Fetched([])))
+      .expect(lastRun == Rejected(IngestLinearFailed(IL::LinearNotConnected)))
+
+  /// ターミナルで答えられた待ちは、キューから外れ、開いていた確認ダイアログも閉じる
+  run settledWaitLeavesQueueAndDialogTest =
+    init
+      .then(changeSettings(true, false, 10))
+      .then(runPropose("hm-db", PA::ClaudeSuggests({ kind: AnswerAgent, content: ANSWERS_FULL })))
+      .then(runAccept("hm-db"))
+      .expect(db.awaiting != NoDialog)
+      .then(terminalAnswers("hm-db"))
+      .then(runIngestHermes(IH::WaitSettled("hm-db")))
+      .expect(and {
+        db.queue == [PERMISSION, THREAD, BUNDLE],
+        db.awaiting == NoDialog,
+        db.dismissed == Set("hm-db"),
+        db.resolvedWaits == Set("hm-db"),
+      })
+      .then(runIngestHermes(IH::WaitSettled("hm-db")))
+      .expect(lastRun == Rejected(IngestHermesFailed(IH::AlreadyResolved)))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-db"))))
+      .expect(lastRun == Rejected(IngestHermesFailed(IH::AlreadyKnown)))
+
+  /// 猶予中に解消された待ちは、確定しても返事を送らず「答えられなかった」にする
+  run resolvedDuringGraceGetsNoReplyTest =
+    init
+      .then(hermesRaises("hm-approve"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .then(runChooseAction("hm-approve", Deny))
+      .then(terminalAnswers("hm-approve"))
+      .then(runIngestHermes(IH::WaitSettled("hm-approve")))
+      .expect(and { db.resolvedWaits == Set("hm-approve"), db.dismissed == Set(), pendingOperation(db) == Set(Act({ kind: Deny, content: NoContent })) })
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == NotSentResolvedNote, world.sendCalls == [], db.log[0].reflection == NotAnswerable })
+
+  /// 猶予中に解消された待ちのスヌーズは、確定してもスヌーズ中に入れず解消済みにする（後でキューに戻らない）
+  run snoozedWaitResolvedDuringGraceIsDismissedTest =
+    init
+      .then(runSnoozeItem("hm-db", InOneHour))
+      .then(terminalAnswers("hm-db"))
+      .then(runIngestHermes(IH::WaitSettled("hm-db")))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .expect(and { db.snoozed == [], db.dismissed == Set("hm-db"), db.resolvedWaits == Set("hm-db") })
+      .then(advanceClock(3600))
+      .then(runWake)
+      .expect(db.queue == [PERMISSION, THREAD, BUNDLE])
+
+  /// 猶予中に解消された待ちを取り消すと、キューに戻さず解消済みにする
+  run undoAfterResolvedDismissesTest =
+    init
+      .then(hermesRaises("hm-approve"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .then(runChooseAction("hm-approve", Deny))
+      .then(runIngestHermes(IH::OpenWaitsListed(Set("hm-db"))))
+      .expect(db.resolvedWaits == Set("hm-approve"))
+      .then(runUndo)
+      .expect(and { db.queue == ALL_ITEMS, db.dismissed == Set("hm-approve"), db.log[0].state == EntryUndone })
+
+  /// webhook が届かなくても、取り直しで開いていない承認を見つけて解消にする
+  run reconcileResolvesMissedSettleTest =
+    init
+      .then(hermesRaises("hm-approve"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .then(terminalAnswers("hm-approve"))
+      .then(runIngestHermes(IH::OpenWaitsListed(Set("hm-db"))))
+      .expect(and { db.queue == ALL_ITEMS, db.dismissed == Set("hm-approve") })
+
+  /// 同じセッションで新しい待ちが届いたら、前の完了報告を解消にする
+  run newWaitSupersedesTurnReportTest =
+    init
+      .then(hermesRaises("hm-turn"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-turn"))))
+      .then(hermesRaises("hm-approve"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .expect(and {
+        note == TurnSuperseded,
+        db.queue == ALL_ITEMS.append(APPROVAL),
+        db.dismissed == Set("hm-turn"),
+        db.resolvedWaits == Set("hm-turn"),
+      })
+
+  /// 次の指示: 届かなければ「送れなかった」。応答が届かなくても（Hermes は受け付けていた）、送り直しは同じ input_id なので
+  /// 2回目は届かず、「届いた」になる
+  run failedInstructionIsRetriedOnceTest =
+    init
+      .then(hermesRaises("hm-turn"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-turn"))))
+      .then(runChooseAction("hm-turn", SendInstruction))
+      .expect(lastRun == Rejected(ChooseActionFailed(CA::BlankInstruction)))
+      .then(editDraft("hm-turn", "draft-b"))
+      .then(runChooseAction("hm-turn", SendInstruction))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayDown))
+      .then(replyRecord)
+      .expect(and { db.log[0].reflection == SendFailed, world.effects == [] })
+      .then(replySend(0, ResponseLost))
+      .then(replyRecord)
+      .expect(and { db.log[0].reflection == SendFailed, world.effects.length() == 1 })
+      .then(replySend(0, GatewayUp))
+      .then(replyRecord)
+      .expect(and { db.log[0].reflection == Reflected, world.effects == [{ itemId: "hm-turn", entryId: 0, key: 0 }], world.sendCalls.length() == 3 })
+
+  /// 送信と記録の間で落ちても、送り直しで指示は二重に届かない
+  run crashBetweenSendAndRecordSendsNoSecondInstructionTest =
+    init
+      .then(hermesRaises("hm-stop"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-stop"))))
+      .then(editDraft("hm-stop", "draft-a"))
+      .then(runChooseAction("hm-stop", SendInstruction))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(crashAfterSend)
+      .expect(and { db.log[0].reflection == NotReflected, world.effects.length() == 1, inFlight == [] })
+      .then(replySend(0, GatewayUp))
+      .then(replyRecord)
+      .expect(and { db.log[0].reflection == Reflected, world.effects.length() == 1 })
+
+  /// ターミナルで先に答えられた承認は、Hermes が受け付けない。「答えられなかった」にして、その待ちを解消にする
+  run hermesAlreadyResolvedIsRecordedTest =
+    init
+      .then(hermesRaises("hm-approve"))
+      .then(runIngestHermes(IH::WaitOpened(hermesWait("hm-approve"))))
+      .then(runChooseAction("hm-approve", Deny))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(terminalAnswers("hm-approve"))
+      .then(replySend(0, GatewayUp))
+      .then(replyRecord)
+      .expect(and {
+        db.log[0].reflection == NotAnswerable,
+        db.resolvedWaits == Set("hm-approve"),
+        world.effects == [],
       })
 }

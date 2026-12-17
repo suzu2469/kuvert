@@ -10,6 +10,7 @@
 // - 「開く」は外のアプリで元のページを開くだけで、キューを変えないので、ここには書かない。
 // - 前提: 確認ダイアログを開いている間は、別の操作を選べない（ConfirmationOpen）。画面はダイアログで塞いでいるが、
 //   ドメインでも同じ答えにする。
+// - 確認が要るかを決める（decideConfirmation）は、提案を承認する（accept-proposal.qnt）も使う。
 module chooseAction {
 
   import queue.* from "./queue"
@@ -21,12 +22,14 @@ module chooseAction {
   type ChooseActionError =
     // 確認ダイアログを開いている
     | ConfirmationOpen
-    // 項目がキューにない（猶予中・確定済み・スヌーズ中・知らない項目）
+    // 項目がキューにない（猶予中・確定済み・スヌーズ中・解消済み・知らない項目）
     | ItemNotInQueue
     // この項目の種類では選べない操作
     | ActionNotOffered
     // 下書きが空か空白だけ（送信）
     | BlankReply
+    // 次の指示が空か空白だけ（エージェントへの次の指示）
+    | BlankInstruction
     // 選択肢のある質問に答えていない（エージェントへの回答）
     | UnansweredQuestions
 
@@ -47,12 +50,16 @@ module chooseAction {
   pure def ensureOffered(target: Item, kind: ActionKind): Result[ActionKind, ChooseActionError] =
     if (actionsFor(target.kind).contains(kind)) Ok(kind) else Err(ActionNotOffered)
 
-  /// ステップ4: 操作の中身を作る（BuildContent）。送信は空でない下書きから、回答は選択肢の質問すべての答えから
+  /// ステップ4: 操作の中身を作る（BuildContent）。送信と次の指示は空でない下書きから、回答は選択肢の質問すべての答えから
   pure def buildContent(target: Item, kind: ActionKind): Result[Content, ChooseActionError] =
     match kind {
       | SendReply => match target.draft {
         | DraftText(text) => if (isBlank(text)) Err(BlankReply) else Ok(ReplyBody(text))
         | NoDraft => Err(BlankReply)
+      }
+      | SendInstruction => match target.draft {
+        | DraftText(text) => if (isBlank(text)) Err(BlankInstruction) else Ok(Instruction(text))
+        | NoDraft => Err(BlankInstruction)
       }
       | AnswerAgent => if (unansweredCount(target) > 0) Err(UnansweredQuestions) else Ok(AgentAnswers(target.answers))
       | Approve => Ok(NoContent)
@@ -61,19 +68,19 @@ module chooseAction {
       | Allow => Ok(NoContent)
       | Deny => Ok(NoContent)
       | AllowForSession => Ok(NoContent)
-      | SetStatus => Ok(NoContent)
       | Rerun => Ok(NoContent)
       | MarkDone => Ok(NoContent)
       | Archive => Ok(NoContent)
       | ArchiveAll => Ok(NoContent)
     }
 
-  /// ステップ5: 確認が要るかを決める（DecideConfirmation）。要れば確認待ちとして保存し、要らなければ猶予を始める
-  pure def decideConfirmation(db: Db, target: Item, kind: ActionKind, content: Content, now: Time): Saved =
+  /// ステップ5: 確認が要るかを決める（DecideConfirmation）。要れば確認待ちとして保存し、要らなければ猶予を始める。
+  /// 出どころ（手で選んだ / 提案を承認した）は、プレビューと監査ログの記録に残す
+  pure def decideConfirmation(db: Db, target: Item, kind: ActionKind, content: Content, basis: Basis, now: Time): Saved =
     if (needsConfirm(db.settings, target, kind))
-      { db: { ...db, awaiting: Showing({ item: target, kind: kind, content: content }) }, events: [] }
+      { db: { ...db, awaiting: Showing({ item: target, kind: kind, content: content, basis: basis }) }, events: [] }
     else
-      startGrace(db, target, Act({ kind: kind, content: content }), NoDialogNeeded, now)
+      startGrace(db, target, Act({ kind: kind, content: content }), NoDialogNeeded, basis, now)
 
   /// 操作を選ぶ（ChooseAction）: 確認中でない → 項目 → 選べる操作 → 中身 → 確認が要るか。最初の失敗で終わる
   pure def chooseAction(db: Db, command: ChooseActionCommand, now: Time): Result[Saved, ChooseActionError] =
@@ -85,7 +92,7 @@ module chooseAction {
           | Err(error) => Err(error)
           | Ok(kind) => match buildContent(target, kind) {
             | Err(error) => Err(error)
-            | Ok(content) => Ok(decideConfirmation(db, target, kind, content, now))
+            | Ok(content) => Ok(decideConfirmation(db, target, kind, content, ByHand, now))
           }
         }
       }

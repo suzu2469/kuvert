@@ -36,9 +36,10 @@ data ソースの接続（Connection） = 接続済み OR 再認証が必要
 ## イベントのつながり
 
 - 前: 画面の操作
-- 後: SourceReconnected → 取り込み（範囲の外。取り込みを再開する）
+- 後: SourceReconnected → 取り込み（Linear なら、すぐに読む。[ingest-linear.md](ingest-linear.md)）
 
 ## 決めたこと・未決事項
 
 - モックは押せば接続済みにする。本物は再認証が通ったときだけ接続済みにする。
 - 再接続してもキューの項目は変えない。
+- Linear の再認証は、個人の API キーを入れ直して資格情報ストア（Windows の資格情報マネージャー、macOS のキーチェーン）に保存し直すこと。
