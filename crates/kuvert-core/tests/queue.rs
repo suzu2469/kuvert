@@ -37,6 +37,52 @@ fn lands_on_the_whole_list_with_the_newest_selected() {
 }
 
 #[test]
+fn sample_parses_every_kind_into_its_body() {
+    let s = state();
+    let kind = |i: &str| match &s.item(&id(i)).unwrap().body {
+        Body::Permission { .. } => "permission",
+        Body::Review { .. } => "review",
+        Body::Thread { .. } => "thread",
+        Body::Mail { .. } => "mail",
+        Body::Clarify { .. } => "clarify",
+        Body::Issue { .. } => "issue",
+        Body::Ci { .. } => "ci",
+        Body::Merge { .. } => "merge",
+        Body::Bundle { .. } => "bundle",
+    };
+    let pairs = [
+        ("cc-migrate", "permission"),
+        ("gh-142", "review"),
+        ("sl-release", "thread"),
+        ("hm-db", "clarify"),
+        ("gm-meeting", "mail"),
+        ("ln-214", "issue"),
+        ("gh-305", "ci"),
+        ("gh-88", "merge"),
+        ("gm-billing", "bundle"),
+    ];
+    for (i, k) in pairs {
+        assert_eq!(kind(i), k, "{i}");
+    }
+    let mig = s.item(&id("cc-migrate")).unwrap();
+    assert_eq!(mig.destructive.as_deref(), Some("DROP TABLE 1 件"));
+    assert_eq!(mig.props.len(), 5);
+    let ci = s.item(&id("gh-305")).unwrap();
+    assert!(
+        matches!(&ci.body, Body::Ci { checks, more: 7 } if checks.iter().filter(|c| !c.ok).count() == 2)
+    );
+    let clarify = s.item(&id("hm-db")).unwrap().body.questions().unwrap();
+    assert!(matches!(clarify[2], Question::Free { .. }));
+    assert_eq!(s.log().len(), 3);
+    assert!(s.log().iter().all(|e| !e.live));
+    assert_eq!(s.sources().len(), 6);
+    assert!(
+        Sample::parse("{}").is_err(),
+        "a malformed sample is an error, not a panic"
+    );
+}
+
+#[test]
 fn j_k_move_and_open_follows_in_detail() {
     let mut s = state();
     s.dispatch(Command::Step(1), T0);
