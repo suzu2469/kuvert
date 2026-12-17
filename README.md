@@ -28,6 +28,11 @@ node design/test/flow.mjs        # HTML モックの動作確認。Chrome が要
 | --- | --- |
 | `crates/kuvert-core` | 判断待ちキューのドメイン（UI に依存しない） |
 | `crates/kuvert-app` | GPUI の画面とキー操作 |
+| `crates/kuvert-hermes` | Hermes Agent との連携（webhook の受信とゲートウェイへの返事） |
+| `crates/kuvert-linear` | Linear の通知を読む（読み取り専用） |
+| `crates/kuvert-claude` | Claude API（構造化出力とモデル一覧） |
+| `crates/kuvert-secrets` | API キーを OS の資格情報ストアに置く |
+| `conformance/hermes` | 実際の Hermes を相手にした連携の確認スクリプトと記録 |
 | `docs/workflows` | ワークフローの文書と Quint の形式仕様 |
 | `design` | HTML の画面モック |
 | `packaging`, `scripts` | インストーラの作成とライセンス表記 |
