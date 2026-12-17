@@ -1,9 +1,3 @@
 # 実データと、それを取得・分析するスクリプトはローカルだけに置く
 data/
 research/
-design/mock-data.js
-# ツールの作業記録と生成物
-.hallmark/
-design/.hallmark/
-design/index.html
-design/states.html

@@ -1,202 +1,400 @@
-// Drives the mock in Chrome: keys, preview, confirm, undo, log, order, draft edits.
-// Usage: HALLMARK_PUPPETEER=<dir with puppeteer-core> CHROME_PATH=<chrome> node design/test/flow.mjs
-import { createRequire } from "node:module";
-import { pathToFileURL, fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
-import { mkdirSync } from "node:fs";
+// Drives index.html and states.html in headless Chrome over the DevTools
+// protocol (no npm dependencies) and checks the flows the mock promises.
+//   node design/test/flow.mjs            CHROME_PATH=<chrome> to override
+//   KUVERT_SHOTS=<dir> node design/test/flow.mjs   also saves screenshots
+import { spawn } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const req = createRequire(join(process.env.HALLMARK_PUPPETEER, "package.json"));
-const puppeteer = (await import(pathToFileURL(req.resolve("puppeteer-core")).href)).default;
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SHOTS = join(HERE, "..", ".hallmark", "flow");
-mkdirSync(SHOTS, { recursive: true });
-const url = pathToFileURL(join(HERE, "..", "index.html")).href;
+const DESIGN = resolve(HERE, "..");
+const SHOTS = process.env.KUVERT_SHOTS ? resolve(process.env.KUVERT_SHOTS) : null;
+const CHROME = process.env.CHROME_PATH || {
+  win32: "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  darwin: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+}[process.platform] || "google-chrome";
+const URL_PLAIN = pathToFileURL(join(DESIGN, "index.html")).href;
+const URL_INDEX = URL_PLAIN + "?grace=1"; // 1-second undo window so the tests do not wait
+const URL_STATES = pathToFileURL(join(DESIGN, "states.html")).href;
 
-const browser = await puppeteer.launch({ executablePath: process.env.CHROME_PATH, headless: true, args: ["--no-sandbox"] });
-const page = await browser.newPage();
-await page.setViewport({ width: 1280, height: 800 });
-const errors = [];
-page.on("pageerror", (e) => errors.push(String(e)));
-await page.goto(url + "#/queue", { waitUntil: "networkidle0" });
-await page.evaluate(() => sessionStorage.clear());
-await page.reload({ waitUntil: "networkidle0" });
-
-const results = [];
-const check = (name, ok, detail = "") => results.push({ name, ok: Boolean(ok), detail });
-const cur = () => page.$eval(".item.is-current", (e) => e.dataset.id).catch(() => null);
-const cursor = () => page.$eval(".row.is-cursor", (e) => e.dataset.for).catch(() => null);
-const mode = () => page.evaluate(() => (document.querySelector("[data-detail]").classList.contains("is-open") ? "detail" : "list"));
-const visibleRows = () => page.$$eval(".row:not([hidden])", (els) => els.map((e) => e.dataset.for));
-const count = () => page.$eval("[data-count]", (e) => e.textContent);
-const press = async (k, mods = []) => { for (const m of mods) await page.keyboard.down(m); await page.keyboard.press(k); for (const m of mods.reverse()) await page.keyboard.up(m); await new Promise((r) => setTimeout(r, 120)); };
-const blur = () => page.evaluate(() => document.activeElement?.blur());
-
-// ---------- the list is the top page ----------
-const N = await page.$$eval(".item", (els) => els.length);
-check("the top page is the list", (await mode()) === "list");
-check(`the list shows all ${N} items`, (await visibleRows()).length === N);
-check("no item detail shows on the list", (await cur()) === null);
-check("the cursor starts on the newest (Hermes)", (await cursor())?.startsWith("hermes-"));
-check(`count shows ${N}`, (await count()) === String(N));
-check("unopened rows read as unread", await page.$$eval(".row", (els) => els.every((e) => !e.classList.contains("is-read"))));
-check("the side panel shows the four views", (await page.$$eval(".side__nav a", (as) => as.filter((a) => a.getBoundingClientRect().height > 0).length)) === 4);
-check("the panel marks the queue as current", (await page.$eval(".side__nav a[aria-current]", (a) => a.textContent)).includes("キュー"));
-const panel = await page.$eval("[data-side]", (s) => { const r = s.getBoundingClientRect(); return { x: r.left, w: r.width, h: r.height }; });
-check("the panel sits on the left, full height", panel.x === 0 && panel.w > 180 && panel.w < 260 && panel.h >= 800, JSON.stringify(panel));
-check("the menu button is hidden while the panel is open on a wide window", await page.$eval("[data-side-toggle]", (b) => getComputedStyle(b).display === "none"));
-const theme = await page.evaluate(() => ({ ground: getComputedStyle(document.body).backgroundColor, panel: getComputedStyle(document.querySelector(".panel")).backgroundColor }));
-check("Nord: the panel is Polar Night nord0 on a darker ground", theme.panel === "rgb(46, 52, 64)" && theme.ground !== theme.panel, JSON.stringify(theme));
-const accentUse = await page.evaluate(() => {
-  const frost = "rgb(136, 192, 208)";
-  return [...document.querySelectorAll("body *")].filter((e) => e.getClientRects().length && ["color", "backgroundColor", "borderTopColor", "borderLeftColor", "fill"].some((p) => getComputedStyle(e)[p] === frost)).map((e) => e.className || e.tagName);
-});
-check("the list uses no accent colour at rest", accentUse.length === 0, accentUse.slice(0, 6).join(","));
-await page.screenshot({ path: join(SHOTS, "0-list.png") });
-await press("j");
-check("j moves the list cursor", (await cursor()) === "gh-88");
-await press("k");
-check("k moves it back", (await cursor())?.startsWith("hermes-"));
-
-// ---------- open, answer the agent ----------
-await press("Enter");
-check("Enter opens the selected item", (await mode()) === "detail" && (await cur())?.startsWith("hermes-"));
-check("the detail shows its position", (await page.$eval("[data-pos]", (e) => e.textContent)) === `1 / ${N}`);
-await page.screenshot({ path: join(SHOTS, "0-detail.png") });
-await press("Enter");
-check("empty answer is refused", await page.$eval(".item.is-current .q.is-current .input", (e) => e.getAttribute("aria-invalid") === "true"));
-for (let i = 0; i < 4; i++) { await blur(); await press("1"); await blur(); await press("Enter"); }
-check("stepper reached question 5", (await page.$eval(".item.is-current", (e) => e.dataset.q)) === "4");
-await blur(); await press("Enter");
-check("AnswerAgent preview opens", await page.$eval(".item.is-current .preview .typed__name", (e) => e.textContent) === "AnswerAgent");
-const answers = await page.$eval(".item.is-current .preview .typed", (e) => e.textContent);
-check("preview lists five answers", (answers.match(/\d\. /g) || []).length === 5, answers.slice(0, 120));
-await page.screenshot({ path: join(SHOTS, "1-preview-answer.png") });
-await press("Escape");
-check("Esc closes the preview and stays on the item", !(await page.$(".item.is-current .preview")) && (await mode()) === "detail");
-await press("Enter"); // re-open from question 5 (current step)
-await press("Enter"); // confirm
-check("after a confirm the detail moves to the next item", (await mode()) === "detail" && (await cur()) === "gh-88");
-check(`count is ${N - 1} during grace`, (await count()) === String(N - 1));
-check("undo strip running", await page.$eval("[data-undo]", (e) => !e.hidden && e.classList.contains("is-running")));
-await page.screenshot({ path: join(SHOTS, "2-grace.png") });
-await press("z");
-check("z undoes and reopens the item", (await cur())?.startsWith("hermes-"));
-check(`count is ${N} after undo`, (await count()) === String(N));
-
-// ---------- back to the list ----------
-await press("u");
-check("u returns to the list", (await mode()) === "list");
-check("the opened row now reads as read", await page.$eval(".row.is-cursor", (e) => e.classList.contains("is-read") && e.dataset.for.startsWith("hermes-")));
-await press("j");
-await press("s");
-check("s snoozes straight from the list", (await mode()) === "list" && !(await visibleRows()).includes("gh-88") && (await count()) === String(N - 1));
-check("the cursor moves to the following row", (await cursor()) === "gh-142", `${await cursor()} rows=${(await visibleRows()).join(",")}`);
-await press("z");
-check("z brings the row back to the list", (await visibleRows()).includes("gh-88") && (await cursor()) === "gh-88");
-
-// ---------- open by click, step with j/k ----------
-await page.click('.row[data-for="gh-142"] .row__link');
-await new Promise((r) => setTimeout(r, 150));
-check("clicking a row opens it", (await mode()) === "detail" && (await cur()) === "gh-142");
-await press("k");
-check("k in the detail goes to the previous item", (await cur()) === "gh-88");
-await press("j");
-check("j in the detail goes to the next item", (await cur()) === "gh-142");
-
-// approve #142 and let the grace run out
-await press("a");
-check("approve preview shows SubmitReview", (await page.$eval(".item.is-current .preview .typed__name", (e) => e.textContent)) === "SubmitReview");
-await press("Enter");
-check("after a confirm the detail moves to the following item, not the head", (await cur()) === "gh-305");
-await new Promise((r) => setTimeout(r, 10600));
-const settled = await page.$eval("[data-undo-text]", (e) => e.textContent);
-check("after grace: says nothing was sent", settled.startsWith("未送信"), settled);
-await page.screenshot({ path: join(SHOTS, "3-unsent.png") });
-
-// order: oldest first, on the list
-await press("Escape");
-check("Esc returns to the list", (await mode()) === "list");
-await page.click('label[for="o-old"]');
-check("oldest first puts #77 on top", (await visibleRows())[0] === "gh-77" && (await cursor()) === "gh-77", `${await cursor()} rows=${(await visibleRows()).join(",")}`);
-await page.click('label[for="o-new"]');
-
-// Gmail draft: edit, confirm, edit count logged
-await page.goto(url + "#/queue/gm-reply", { waitUntil: "networkidle0" });
-check("deep link opens the Gmail item", (await cur()) === "gm-reply");
-await page.focus("#gm-reply-draft");
-await page.keyboard.down("Control"); await page.keyboard.press("End"); await page.keyboard.up("Control");
-await page.keyboard.type("\n追伸: 日程の候補は平日の夜だと助かります。");
-const help = await page.$eval("#gm-reply [data-edit-count]", (e) => e.textContent);
-check("draft edit is counted", /^\d+ 文字変更$/.test(help), help);
-await press("Enter", ["Control"]);
-check("Ctrl+Enter from the draft opens the Reply preview", (await page.$eval(".item.is-current .preview .typed__name", (e) => e.textContent)) === "Reply");
-await page.screenshot({ path: join(SHOTS, "4-preview-reply.png") });
-await press("Enter");
-await page.reload({ waitUntil: "networkidle0" }); // leave mid-grace: nothing may be sent
-
-// disabled primary does nothing
-await page.goto(url + "#/queue/gh-77", { waitUntil: "networkidle0" });
-await press("Enter");
-check("disabled SetStatus opens no preview", !(await page.$(".item.is-current .preview")));
-check("an item the user was unassigned from is not queued", !(await page.$("#gh-91")));
-
-// the log, reached from the panel
-await page.goto(url + "#/queue", { waitUntil: "networkidle0" });
-await page.click('.side__nav a[href$="#/log"]');
-await new Promise((r) => setTimeout(r, 150));
-check("the panel link opens the log and marks it current", (await page.$eval(".side__nav a[aria-current]", (a) => a.textContent)).includes("監査ログ") && (await page.$eval('[data-view="log"]', (v) => v.classList.contains("is-active"))));
-const rows = await page.$$eval("[data-trail] > li", (els) => els.map((e) => e.textContent));
-check("log has the confirmed and undone entries", rows.length >= 4, `${rows.length} rows`);
-check("log records an undo", rows.some((r) => r.includes("取り消し")));
-check("log records the draft edit", rows.some((r) => r.includes("下書きの編集")));
-check("log never claims a send", rows.every((r) => !/送りました|送信しました/.test(r)));
-check("a grace cut short by leaving the page is logged as not sent", rows.some((r) => r.includes("中断、未送信")));
-await page.screenshot({ path: join(SHOTS, "5-log.png"), fullPage: true });
-await page.goto(url + "#/metrics", { waitUntil: "networkidle0" });
-await page.screenshot({ path: join(SHOTS, "6-metrics.png"), fullPage: true });
-await page.goto(url + "#/sources", { waitUntil: "networkidle0" });
-await page.screenshot({ path: join(SHOTS, "7-sources.png"), fullPage: true });
-
-// a narrow window: tables scroll in their own box, preview and grace stay readable
-await page.setViewport({ width: 375, height: 760 });
-await page.goto(url + "#/sources", { waitUntil: "networkidle0" });
-const wrap = await page.$eval("#sources .table-wrap", (w) => ({ sw: w.scrollWidth, cw: w.clientWidth, ox: getComputedStyle(w).overflowX }));
-check("375: the sources table scrolls inside its box", wrap.sw <= wrap.cw || wrap.ox === "auto", JSON.stringify(wrap));
-check("375: the page itself does not overflow", await page.evaluate(() => document.documentElement.scrollWidth <= 375));
-const tabShown = await page.$eval(".side__nav a[aria-current]", (a) => a.getBoundingClientRect().height === 0);
-check("375: the panel folds into a menu", tabShown && (await page.$eval("[data-side-toggle]", (b) => getComputedStyle(b).display !== "none")));
-await page.click("[data-side-toggle]");
-const menuOpen = await page.$eval(".side__nav a[aria-current]", (a) => ({ h: a.getBoundingClientRect().height, text: a.textContent, expanded: document.querySelector("[data-side-toggle]").getAttribute("aria-expanded") }));
-check("375: the menu opens and marks the current view", menuOpen.h > 0 && menuOpen.text.includes("ソースと設定") && menuOpen.expanded === "true", JSON.stringify(menuOpen));
-await page.screenshot({ path: join(SHOTS, "8-menu-375.png") });
-await page.keyboard.press("Escape");
-check("375: Esc closes the menu", (await page.$eval("[data-side-toggle]", (b) => b.getAttribute("aria-expanded"))) === "false");
-await page.screenshot({ path: join(SHOTS, "8-sources-375.png") });
-await page.evaluate(() => sessionStorage.clear());
-await page.goto(url + "#/queue/gh-142", { waitUntil: "networkidle0" });
-await press("a");
-await page.screenshot({ path: join(SHOTS, "9-preview-375.png") });
-const typedWidth = await page.$eval(".item.is-current .preview .typed dd", (d) => d.getBoundingClientRect().width);
-check("375: typed values get the full width", typedWidth > 200, String(typedWidth));
-await press("Enter");
-await page.screenshot({ path: join(SHOTS, "10-grace-375.png") });
-await press("z");
-await page.goto(url + "#/queue", { waitUntil: "networkidle0" });
-await page.screenshot({ path: join(SHOTS, "11-list-375.png") });
-check("375: the list does not overflow", await page.evaluate(() => document.documentElement.scrollWidth <= 375));
-check("375: the order labels stay on one line", await page.$$eval(".seg label", (ls) => ls.every((l) => l.getBoundingClientRect().height <= 40)));
-
-// no explanatory sentences in the chrome: only the items' own content (bodies, questions) may run as prose
-await page.setViewport({ width: 1280, height: 800 });
-const prose = [];
-for (const v of ["queue", "log", "metrics", "sources"]) {
-  await page.goto(url + "#/" + v, { waitUntil: "networkidle0" });
-  prose.push(...(await page.$$eval("p, figcaption, legend, label, h1, h2, td, th, dd, li, span", (els) => els.filter((e) => e.getClientRects().length && !e.closest(".body, .q, .item, .chart") && /[。]/.test(e.textContent)).map((e) => e.textContent.trim().slice(0, 40)))));
+let passed = 0, failed = 0;
+function check(name, ok, detail = "") {
+  if (ok) { passed++; console.log("PASS " + name); }
+  else { failed++; console.log("FAIL " + name + (detail ? " — " + detail : "")); }
 }
-check("the UI carries no explanatory sentences", prose.length === 0, [...new Set(prose)].slice(0, 5).join(" | "));
-check("no script errors", errors.length === 0, errors.join(" | "));
-await browser.close();
-for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"}  ${r.name}${r.detail && !r.ok ? `  (${r.detail})` : ""}`);
-const failed = results.filter((r) => !r.ok).length;
-console.log(`${results.length - failed}/${results.length} passed`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- minimal CDP client ----------
+
+async function launch() {
+  const profile = mkdtempSync(join(tmpdir(), "kuvert-cdp-"));
+  const proc = spawn(CHROME, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`,
+    "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--allow-file-access-from-files", "about:blank"],
+    { stdio: ["ignore", "ignore", "pipe"] });
+  const wsUrl = await new Promise((res, rej) => {
+    let buf = "";
+    const to = setTimeout(() => rej(new Error("Chrome did not start: " + CHROME)), 20000);
+    proc.stderr.on("data", (d) => {
+      buf += d;
+      const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (m) { clearTimeout(to); res(m[1]); }
+    });
+    proc.on("error", rej);
+  });
+  const ws = new WebSocket(wsUrl);
+  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  let id = 0;
+  const waiters = new Map(), listeners = new Set();
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.id && waiters.has(m.id)) {
+      const w = waiters.get(m.id); waiters.delete(m.id);
+      m.error ? w.rej(new Error(m.error.message)) : w.res(m.result);
+    } else listeners.forEach((f) => f(m));
+  };
+  const send = (method, params = {}, sessionId) => new Promise((res, rej) => {
+    const i = ++id; waiters.set(i, { res, rej });
+    ws.send(JSON.stringify({ id: i, method, params, sessionId }));
+  });
+  const close = async () => {
+    try { await send("Browser.close"); } catch { /* already gone */ }
+    ws.close();
+    await sleep(300);
+    try { rmSync(profile, { recursive: true, force: true }); } catch { /* locked on Windows */ }
+  };
+  return { send, listeners, close };
+}
+
+const KEYS = {
+  Enter: { code: "Enter", vk: 13, text: "\r" }, Escape: { code: "Escape", vk: 27 },
+  ArrowDown: { code: "ArrowDown", vk: 40 }, ArrowUp: { code: "ArrowUp", vk: 38 },
+  "/": { code: "Slash", vk: 191, text: "/" }, "?": { code: "Slash", vk: 191, text: "?", mods: 8 },
+};
+
+async function page(b, w = 1440, h = 900) {
+  const { targetId } = await b.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await b.send("Target.attachToTarget", { targetId, flatten: true });
+  const s = (m, p) => b.send(m, p, sessionId);
+  const errors = [];
+  b.listeners.add((m) => {
+    if (m.sessionId !== sessionId) return;
+    if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+    if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") errors.push(m.params.args.map((a) => a.value ?? a.description).join(" "));
+    if (m.method === "Log.entryAdded" && m.params.entry.level === "error") errors.push(m.params.entry.text);
+  });
+  await s("Runtime.enable"); await s("Page.enable"); await s("Log.enable");
+  await s("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+  const p = {
+    errors,
+    async size(width, height, mobile = false) { await s("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile }); },
+    async go(url) {
+      await s("Page.navigate", { url: "about:blank" }); // a hash-only change would keep the old state
+      await sleep(50);
+      await s("Page.navigate", { url });
+      for (let i = 0; i < 100; i++) { await sleep(50); if ((await p.eval("document.readyState")) === "complete") break; }
+      await sleep(120);
+    },
+    async eval(expr) {
+      const r = await s("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+      return r.result.value;
+    },
+    async key(key, mods = 0) {
+      const k = KEYS[key];
+      if (k) {
+        const m = mods | (k.mods || 0);
+        await s("Input.dispatchKeyEvent", { type: k.text ? "keyDown" : "rawKeyDown", key, code: k.code, windowsVirtualKeyCode: k.vk, text: m & 2 ? undefined : k.text, modifiers: m });
+        await s("Input.dispatchKeyEvent", { type: "keyUp", key, code: k.code, windowsVirtualKeyCode: k.vk, modifiers: m });
+      } else {
+        const vk = key.toUpperCase().charCodeAt(0);
+        await s("Input.dispatchKeyEvent", { type: "keyDown", key, code: /[a-z]/i.test(key) ? "Key" + key.toUpperCase() : "Digit" + key, text: key, windowsVirtualKeyCode: vk, modifiers: mods });
+        await s("Input.dispatchKeyEvent", { type: "keyUp", key, windowsVirtualKeyCode: vk, modifiers: mods });
+      }
+      await sleep(60);
+    },
+    async type(text) { await s("Input.insertText", { text }); await sleep(60); },
+    async click(sel) {
+      const box = await p.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null; e.scrollIntoView({block:"nearest"}); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+      if (!box) throw new Error("no element " + sel);
+      for (const type of ["mousePressed", "mouseReleased"]) await s("Input.dispatchMouseEvent", { type, x: box[0], y: box[1], button: "left", clickCount: 1 });
+      await sleep(80);
+    },
+    async shot(name) {
+      if (!SHOTS) return;
+      mkdirSync(SHOTS, { recursive: true });
+      const { data } = await s("Page.captureScreenshot", { format: "png" });
+      writeFileSync(join(SHOTS, name + ".png"), Buffer.from(data, "base64"));
+    },
+    async setSetting(key, value) {
+      await p.eval(`(() => { const s = document.querySelector('[data-setting="${key}"]'); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    },
+    text: (sel) => p.eval(`(document.querySelector(${JSON.stringify(sel)})||{}).textContent||""`),
+    count: (sel) => p.eval(`document.querySelectorAll(${JSON.stringify(sel)}).length`),
+    visible: (sel) => p.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); return !!e && e.offsetWidth > 0 && e.offsetHeight > 0; })()`),
+    mode: () => p.eval(`document.querySelector('.queue').getAttribute('data-mode')`),
+    selected: () => p.eval(`(document.querySelector('.row[data-selected="true"]')||{}).dataset?.id||null`),
+    dialogOpen: (id) => p.eval(`document.getElementById(${JSON.stringify(id)}).open`),
+    items: () => p.eval(`window.KuvertUI.state.items.length`),
+    log: () => p.eval(`window.KuvertUI.state.log.filter(e => e.live).map(e => ({ verb: e.verb, state: e.state, text: e.text }))`),
+  };
+  await p.size(w, h);
+  return p;
+}
+
+// ---------- tests ----------
+
+const b = await launch();
+try {
+  const p = await page(b);
+
+  // load: the whole list first
+  await p.go(URL_INDEX);
+  check("index: html lang is ja", (await p.eval("document.documentElement.lang")) === "ja");
+  check("index: 9 items in the queue", (await p.count(".row")) === 9);
+  check("index: lands on the list, not an item", (await p.mode()) === "list" && !(await p.visible(".detail-pane")));
+  check("index: newest item is selected first", (await p.selected()) === "cc-migrate");
+  const font = await p.eval("getComputedStyle(document.body).fontFamily");
+  check("index: Japanese font stack (no Simplified Chinese face first)", /Yu Gothic UI|Hiragino Sans/.test(font) && !/^"?(PingFang SC|Microsoft YaHei)/.test(font), font.slice(0, 80));
+  check("index: list has keyboard focus on load", await p.eval("document.activeElement.matches('[data-list]')"));
+  check("index: a source that cannot be fetched shows in the queue", (await p.text("[data-banners]")).includes("Linear から取得できません"));
+  check("index: and in the sidebar", (await p.count('[data-filter="linear"] .nav__alert')) === 1);
+  await p.shot("01-queue");
+
+  // j / k on the list, Enter opens, Esc returns
+  await p.key("j");
+  check("j: moves to the next row", (await p.selected()) === "gh-142");
+  await p.key("k");
+  check("k: moves back", (await p.selected()) === "cc-migrate");
+  await p.key("ArrowDown");
+  check("↓: moves like j", (await p.selected()) === "gh-142");
+  await p.key("Enter");
+  check("Enter: opens the selected item", (await p.mode()) === "detail" && (await p.text("#detail-title")) === "トークンの有効期限を設定から読む" && !(await p.visible(".list-pane")));
+  check("detail: why-now line under the title", (await p.text(".why")).includes("mika-dev がレビューを依頼") && (await p.text(".why__wait")) === "35 分待ち");
+  check("detail: properties sit in their own column", await p.visible(".detail__aside .props"));
+  check("detail: buttons carry their key", (await p.text('[data-act="approve"] .btn-key')) === "A" && (await p.text('[data-act="done"] .btn-key')) === "E");
+  await p.shot("02-detail");
+  await p.key("j");
+  check("j in an item: opens the next item", (await p.mode()) === "detail" && (await p.text("#detail-title")) === "v2.4 リリースノートの確認");
+  await p.key("k");
+  await p.key("Escape");
+  check("Esc: back to the list, selection kept", (await p.mode()) === "list" && (await p.selected()) === "gh-142" && (await p.eval("document.activeElement.matches('[data-list]')")));
+
+  // confirm, cancel
+  await p.key("a");
+  check("a on a review: opens the confirm dialog", await p.dialogOpen("confirm"));
+  check("confirm: shows who is notified", (await p.text("[data-confirm-rows]")).includes("mika-dev"));
+  await p.shot("03-confirm");
+  await p.key("Escape");
+  check("Esc: closes the dialog without acting", !(await p.dialogOpen("confirm")) && (await p.count(".row")) === 9 && (await p.log()).length === 0);
+
+  // confirm, then undo within the grace period
+  await p.key("a");
+  await p.key("Enter", 2);
+  check("Ctrl+Enter in the dialog: commits", (await p.count(".row")) === 8);
+  check("commit: selection moves to the next row", (await p.selected()) === "sl-release");
+  check("commit: undo toast is shown", (await p.text("[data-toasts]")).includes("取り消す"));
+  check("commit: audit log holds it as pending", (await p.log())[0]?.state === "pending");
+  await p.shot("04-toast");
+  await p.key("z");
+  check("z: restores the item", (await p.count(".row")) === 9 && (await p.selected()) === "gh-142");
+  check("z: log records the undo", (await p.log())[0]?.state === "undone");
+  check("z: toast is gone", (await p.count("[data-toasts] .toast")) === 0);
+
+  // confirm with Enter on the focused button, let the grace period pass
+  await p.key("a");
+  check("confirm: the confirm button has focus", await p.eval("document.activeElement.matches('[data-confirm-ok]')"));
+  await p.key("Enter");
+  await sleep(1400);
+  check("grace period: entry becomes confirmed", (await p.log())[0]?.state === "done");
+  check("grace period: toast closes", (await p.count("[data-toasts] .toast")) === 0);
+
+  // destructive agent command: always confirmed, even with agent answers set to 確認しない
+  await p.go(URL_INDEX + "#/queue/cc-migrate");
+  check("hash: deep link opens the item", (await p.mode()) === "detail" && (await p.selected()) === "cc-migrate");
+  check("destructive: DROP is a flagged property", (await p.text(".props dd.danger")).includes("DROP TABLE 1 件"));
+  check("destructive: 常に許可 sits apart as a quiet button", await p.eval("!!document.querySelector('.act-spacer ~ [data-act=allowSession][data-variant=ghost]')"));
+  await p.key("a");
+  check("destructive: 許可 opens the confirm dialog", (await p.dialogOpen("confirm")) && (await p.text("[data-confirm-rows]")).includes("DROP TABLE 1 件"));
+  await p.shot("05-destructive");
+  await p.key("Escape");
+  check("destructive: cancelling leaves it queued", (await p.items()) === 9 && (await p.log()).length === 0);
+  await p.key("d");
+  check("d: 拒否 needs no dialog", !(await p.dialogOpen("confirm")) && (await p.log())[0]?.verb === "拒否");
+
+  // reply: edit the draft, send what was edited, move on to the next item
+  await p.go(URL_INDEX + "#/queue/gm-meeting");
+  check("reply: draft starts unedited", (await p.text("[data-edit-count]")) === "未編集");
+  await p.key("r");
+  check("r: focuses the draft", await p.eval("document.activeElement.matches('[data-draft]')"));
+  await p.eval("(() => { const t = document.querySelector('[data-draft]'); t.selectionStart = t.selectionEnd = t.value.length; })()");
+  await p.type("\n追伸です");
+  check("reply: edit count follows the draft", (await p.text("[data-edit-count]")) === "編集 5 文字");
+  await p.shot("06-compose");
+  await p.key("Enter", 2);
+  check("Ctrl+Enter in the draft: confirm shows the edited text", (await p.text("[data-confirm-text]")).includes("追伸です"));
+  await p.click("[data-confirm-ok]");
+  const sent = (await p.log())[0];
+  check("reply: the confirmed text is what was edited", sent?.verb === "返信" && sent.text.includes("追伸です"));
+  check("reply: the next item opens", (await p.mode()) === "detail" && (await p.text("#detail-title")) === "通知設定が保存されない");
+
+  // agent question: answer needs every choice
+  await p.go(URL_INDEX + "#/queue/hm-db");
+  check("answer: disabled until each choice is picked", await p.eval("document.querySelector('[data-act=answer]').disabled"));
+  await p.click('.qa input[value="今夜 22 時"]');
+  await p.click('.qa input[value="7 日残して削除"]');
+  check("answer: enabled once picked", !(await p.eval("document.querySelector('[data-act=answer]').disabled")));
+  await p.shot("07-clarify");
+  await p.key("a");
+  const answered = (await p.log())[0];
+  check("a on a focused radio: answers without a dialog", answered?.verb === "回答" && answered.text.includes("今夜 22 時") && !(await p.dialogOpen("confirm")));
+
+  // archive needs no dialog; snooze picks a time
+  await p.go(URL_INDEX + "#/queue/gm-billing");
+  await p.key("e");
+  check("e: archives without a dialog", (await p.items()) === 8 && (await p.log())[0]?.verb === "アーカイブ");
+  await p.go(URL_INDEX + "#/queue/ln-214");
+  await p.key("s");
+  check("s: opens the snooze menu", await p.dialogOpen("snooze"));
+  await p.shot("08-snooze");
+  await p.key("3");
+  check("snooze: number key picks the option", (await p.log())[0]?.verb === "スヌーズ（明日の朝）");
+
+  // CI item
+  await p.go(URL_INDEX + "#/queue/gh-305");
+  check("ci: failing checks are listed", (await p.count('.checks [data-ok="false"]')) === 2);
+  await p.shot("09-ci");
+
+  // settings drive the flow: undo window and confirmation
+  await p.go(URL_PLAIN);
+  await p.key("j"); await p.key("e");
+  check("grace: default undo window is 10 seconds", (await p.text("[data-left]")) === "あと 10 秒");
+  await p.key("z");
+  await p.key("g"); await p.key("s");
+  await p.setSetting("grace", "30 秒");
+  await p.setSetting("confirm:agent", "毎回確認");
+  await p.key("g"); await p.key("q");
+  await p.key("j"); await p.key("e");
+  check("grace: the setting changes the undo window", (await p.text("[data-left]")) === "あと 30 秒");
+  await p.key("z");
+  await p.key("k"); await p.key("k");
+  check("settings: back on the first row", (await p.selected()) === "cc-migrate");
+  await p.key("d");
+  check("confirm setting: agent answers now ask first", await p.dialogOpen("confirm"));
+  await p.key("Escape");
+
+  // filter, search, sort
+  await p.go(URL_INDEX);
+  await p.click('[data-filter="github"]');
+  check("sidebar: source filter keeps only that source", (await p.count(".row")) === 3 && (await p.eval("[...document.querySelectorAll('.row')].every(r => r.querySelector('.row__meta').textContent.includes('example-org'))")));
+  check("sidebar: the filter is marked current", await p.eval("document.querySelector('[data-filter=github]').getAttribute('aria-current') === 'true' && !document.querySelector('[data-view-link=queue]').classList.contains('tone-nav-item-active')"));
+  check("sidebar: banner only for the filtered source", (await p.count("[data-banners] .banner")) === 0);
+  await p.click('[data-view-link="queue"]');
+  check("sidebar: キュー clears the filter", (await p.count(".row")) === 9);
+  await p.key("/");
+  check("/: focuses the search box", await p.eval("document.activeElement.matches('[data-search]')"));
+  await p.type("DB");
+  check("search: narrows the list", (await p.count(".row")) === 2);
+  await p.key("Escape");
+  check("search: Esc clears it and returns to the list", (await p.count(".row")) === 9 && (await p.eval("document.activeElement.matches('[data-list]')")));
+  await p.click('[data-sort="old"]');
+  check("sort: oldest first", (await p.eval("document.querySelector('.row').dataset.id")) === "gm-billing");
+  await p.click('[data-sort="source"]');
+  check("sort: by source groups the rows", (await p.count(".list__group")) === 6 && (await p.text(".list__group")) === "GitHub");
+
+  // other views
+  await p.key("g"); await p.key("l");
+  check("g l: audit log view", await p.eval("!document.querySelector('[data-view=log]').hidden"));
+  check("log: never claims anything was sent", !/送りました|送信しました|送信済み|送信完了/.test(await p.text("[data-log]")));
+  await p.shot("10-log");
+  await p.key("g"); await p.key("m");
+  check("g m: inflow view with 28 days", (await p.count(".bar")) === 28 && (await p.count(".kpi")) === 4);
+  check("inflow: bars have height", await p.eval("[...document.querySelectorAll('.bar')].filter(b => b.getBoundingClientRect().height > 4).length >= 20"));
+  check("inflow: chart title differs from the KPI labels", !(await p.eval("[...document.querySelectorAll('.kpi__label')].some(l => l.textContent === document.getElementById('chart-title').textContent)")));
+  await p.shot("11-metrics");
+  await p.key("g"); await p.key("s");
+  check("g s: settings view", (await p.count("[data-settings] .tone-settings-row")) === 13);
+  await p.click("[data-switch]");
+  check("settings: switch toggles", (await p.eval("document.querySelector('[data-switch]').getAttribute('aria-checked')")) === "false");
+  check("settings: expired source is flagged", (await p.text("[data-settings]")).includes("再認証が必要"));
+  await p.shot("12-settings");
+  await p.click('[data-settings] [data-reconnect="linear"]');
+  check("reconnect: settings row turns connected", !(await p.text("[data-settings]")).includes("再認証が必要"));
+  await p.key("g"); await p.key("q");
+  check("reconnect: queue banner and sidebar alert clear", (await p.count("[data-banners] .banner")) === 0 && (await p.count(".nav__alert")) === 0);
+  await p.key("?");
+  check("?: keyboard reference opens", (await p.count("[data-keys] dt")) >= 15);
+  await p.shot("13-keys");
+  await p.key("Escape");
+  check("keyboard reference: Esc closes", !(await p.dialogOpen("keys")));
+
+  // chrome carries no explanatory sentences (list and item)
+  const CHROME_SEL = "[...document.querySelectorAll('.side, .pane__head, .banners, .detail__bar, .detail__actions, .page__head')].map(e => e.textContent).join(' ')";
+  const chromeList = await p.eval(CHROME_SEL);
+  await p.key("Enter");
+  const chromeItem = await p.eval(CHROME_SEL);
+  check("chrome: no explanatory sentences", !/[。]/.test(chromeList + chromeItem));
+  await p.key("Escape");
+
+  // theme
+  const bgLight = await p.eval("getComputedStyle(document.body).backgroundColor");
+  await p.click("[data-theme-toggle]");
+  check("theme: toggles dark", await p.eval("document.documentElement.classList.contains('dark')"));
+  check("theme: dark changes the canvas", (await p.eval("getComputedStyle(document.body).backgroundColor")) !== bgLight);
+  await p.shot("14-dark");
+  await p.eval("document.querySelector('[data-list]').focus()");
+  await p.key("Enter");
+  await p.shot("15-dark-detail");
+  await p.go(URL_INDEX);
+  check("theme: the choice survives a reload", await p.eval("document.documentElement.classList.contains('dark')"));
+  await p.click("[data-theme-toggle]");
+
+  // clear the whole queue: inbox zero
+  await p.go(URL_INDEX);
+  for (let i = 0; i < 12 && (await p.items()); i++) {
+    const it = await p.eval("window.KuvertUI.state.items.find(x => x.id === window.KuvertUI.state.sel).actions");
+    if (it.includes("snooze")) { await p.key("s"); await p.key("1"); } else await p.key("e");
+  }
+  await sleep(1300);
+  check("inbox zero: empty state after the last item", (await p.count(".row")) === 0 && (await p.text("[data-list-empty]")).includes("受信箱ゼロ"));
+  await p.shot("16-zero");
+
+  // narrow window
+  await p.size(390, 844, true);
+  await p.go(URL_INDEX);
+  check("390px: sidebar is tucked away", await p.eval("getComputedStyle(document.querySelector('[data-side]')).visibility === 'hidden'"));
+  check("390px: sort control is a 44px touch target", await p.eval("document.querySelector('.tone-segmented-item').getBoundingClientRect().height >= 44"));
+  await p.click('.row[data-id="gh-142"]');
+  check("390px: tapping a row opens its detail", (await p.visible(".detail-pane")) && !(await p.visible(".list-pane")));
+  check("390px: no horizontal overflow", await p.eval("document.documentElement.scrollWidth <= innerWidth"));
+  await p.shot("17-phone-detail");
+  await p.click(".detail-pane [data-back]");
+  check("390px: back returns to the list", await p.visible(".list-pane"));
+  await p.click(".list-pane [data-side-open]");
+  await sleep(300);
+  check("390px: menu opens the sidebar", await p.eval("getComputedStyle(document.querySelector('[data-side]')).visibility === 'visible'"));
+  await p.shot("18-phone-side");
+  await p.key("Escape");
+  await sleep(300);
+  check("390px: Esc closes the sidebar", await p.eval("getComputedStyle(document.querySelector('[data-side]')).visibility === 'hidden'"));
+
+  check("index: no console errors (incl. CSP)", p.errors.length === 0, p.errors.slice(0, 3).join(" | "));
+
+  // states page
+  const q = await page(b);
+  await q.go(URL_STATES);
+  check("states: 8 specimens", (await q.count(".specimen")) === 8);
+  check("states: no console errors", q.errors.length === 0, q.errors.slice(0, 3).join(" | "));
+  await q.shot("19-states");
+
+  // static rules
+  const css = readFileSync(join(DESIGN, "app.css"), "utf8");
+  check("app.css: no hard-coded colours", !/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i.test(css.replace(/\/\*[\s\S]*?\*\//g, "")));
+  check("app.css: no transition: all", !/transition\s*:\s*all/.test(css));
+} finally {
+  await b.close();
+}
+
+console.log(`\n${passed}/${passed + failed} passed`);
 process.exit(failed ? 1 : 0);
