@@ -1,5 +1,6 @@
 [toolchain]
-# gpui-kit 0.9.1 (gpui-pre 0.3) uses slice::as_array, stable since Rust 1.95.
-channel = "1.95.0"
+# gpui-kit 0.9.1 (gpui-pre 0.3) uses slice::as_array (stable in 1.95) and
+# gpui-pre-macos calls Option::map_or_default (stable in 1.98).
+channel = "1.98.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]

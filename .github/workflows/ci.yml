@@ -50,18 +50,13 @@ jobs:
           name: kuvert-windows-x64-setup
           path: out/*.exe
 
-  # macOS minutes bill at 10x on a private repo: one job, no packaging here.
+  # Checks and a smoke launch only; release.yml builds the .dmg.
   macos:
     runs-on: macos-latest
-    # gpui-pre-macos (every 0.3.x) calls Option::map_or_default, stable
-    # only since Rust 1.98. Windows and local builds stay on
-    # rust-toolchain.toml (1.95.0); macOS overrides it here.
-    env:
-      RUSTUP_TOOLCHAIN: 1.98.0
     steps:
       - uses: actions/checkout@v4
-      - name: Rust toolchain (1.98.0, see env)
-        run: rustup toolchain install 1.98.0 --profile minimal -c clippy -c rustfmt
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
