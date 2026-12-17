@@ -1,0 +1,68 @@
+[
+  {
+    "__typename": "IssueNotification",
+    "id": "e2e-0001",
+    "type": "issueAssignedToYou",
+    "category": "assignments",
+    "createdAt": "2026-12-16T09:00:00.000Z",
+    "updatedAt": "2026-12-16T09:00:00.000Z",
+    "readAt": null,
+    "archivedAt": null,
+    "snoozedUntilAt": null,
+    "actor": { "displayName": "mika-dev" },
+    "botActor": null,
+    "externalUserActor": null,
+    "issue": {
+      "identifier": "LUM-42",
+      "title": "Export fails for projects with an empty palette",
+      "url": "https://linear.app/example-org/issue/LUM-42/export-fails",
+      "state": { "name": "In Progress", "type": "started" }
+    },
+    "comment": null
+  },
+  {
+    "__typename": "IssueNotification",
+    "id": "e2e-0002",
+    "type": "issueStatusChanged",
+    "category": "statusChanges",
+    "createdAt": "2026-12-16T09:05:00.000Z",
+    "updatedAt": "2026-12-16T09:05:00.000Z",
+    "readAt": null,
+    "archivedAt": null,
+    "snoozedUntilAt": null,
+    "actor": { "displayName": "sora-ops" },
+    "botActor": null,
+    "externalUserActor": null,
+    "issue": {
+      "identifier": "LUM-43",
+      "title": "Rotate the staging certificate",
+      "url": "https://linear.app/example-org/issue/LUM-43/rotate-cert",
+      "state": { "name": "Done", "type": "completed" }
+    },
+    "comment": null
+  },
+  {
+    "__typename": "IssueNotification",
+    "id": "e2e-0003",
+    "type": "issueCommentMention",
+    "category": "mentions",
+    "createdAt": "2026-12-16T09:10:00.000Z",
+    "updatedAt": "2026-12-16T09:10:00.000Z",
+    "readAt": null,
+    "archivedAt": null,
+    "snoozedUntilAt": null,
+    "actor": { "displayName": "sora-ops" },
+    "botActor": null,
+    "externalUserActor": null,
+    "issue": {
+      "identifier": "LUM-44",
+      "title": "Release notes for 2.3 [fail]",
+      "url": "https://linear.app/example-org/issue/LUM-44/release-notes",
+      "state": { "name": "Todo", "type": "unstarted" }
+    },
+    "comment": {
+      "body": "Could you look over the release notes before Friday?",
+      "url": "https://linear.app/example-org/issue/LUM-44#comment-1a2b"
+    }
+  }
+]

@@ -68,6 +68,43 @@ jobs:
             ${{ runner.temp }}/conformance/*.log
           if-no-files-found: ignore
 
+  # kuvert-runtime end to end (e2e/e2e.py): the headless runtime against a real
+  # Hermes v1.0.0 sandboxed exactly like hermes-conformance, a fake Claude and a
+  # fake Linear (e2e/fakes.py). No real LLM or API is called.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: v1.0.0
+          path: hermes-agent
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: tmux
+        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+      - name: Build the probe and the headless runtime
+        run: cargo build --locked -p kuvert-hermes -p kuvert-runtime --features kuvert-hermes/probe
+      - name: Hermes environment
+        run: hermes-agent/scripts/run-in-hermes-env python --version
+      - name: E2E
+        run: python3 e2e/e2e.py --hermes-checkout hermes-agent --out "$RUNNER_TEMP/e2e"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kuvert-e2e
+          path: |
+            ${{ runner.temp }}/e2e/summary.md
+            ${{ runner.temp }}/e2e/summary.json
+            ${{ runner.temp }}/e2e/kuvert-final.json
+            ${{ runner.temp }}/e2e/*.log
+            ${{ runner.temp }}/e2e/fakes/*.jsonl
+            ${{ runner.temp }}/e2e/screens/*.txt
+          if-no-files-found: ignore
+
   windows:
     runs-on: windows-latest
     steps:
