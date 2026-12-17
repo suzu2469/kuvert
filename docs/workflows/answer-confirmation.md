@@ -36,7 +36,7 @@ workflow "送る前の確認に答える" =
 
 ```
 data 確認を通ったか（Confirmation） = 確認ダイアログで見せた中身つき（ConfirmedInDialog） OR 確認が要らなかった（NoDialogNeeded）
-data 確認済みの返信（ConfirmedReply） = 項目 AND 確認ダイアログで見せた返信の本文
+data 確認済みの操作（ConfirmedAction） = 項目 AND 操作の種類 AND 確認ダイアログで見せた中身（返信なら本文）
 ```
 
 状態の流れ: プレビュー（確認待ち）→ 確認済み → 猶予中

@@ -15,7 +15,7 @@
 //   ルールがない（ルール11）。
 // - 確認ダイアログを開いている間の下書きの編集も選べるようにした（画面では塞いでいるが、性質はそれに頼らない）。
 // - 前提: 項目は検査の最初にすべてキューにあり、新しく届かない（取り込みは範囲の外）。取り込みが、キュー・猶予中・
-//   確定済み・スヌーズ中のどこかにある項目をもう一度足さないことは、取り込みの仕様で決める（決めてほしいことに書いた）。
+//   確定済み・スヌーズ中のどこかにある項目をもう一度足さないことは、取り込みの仕様で決める（合意 7）。
 // - 各サービスへの反映（ActionFinalized を受けて動く）は書かない。アウトボックスに積むところまで。
 module decisionQueue {
 
@@ -497,6 +497,7 @@ module decisionQueue {
         db.log[0].state == EntryFinalized,
         db.log[0].confirmation == ConfirmedInDialog(ReplyBody("draft-a")),
         db.log[0].reflection == NotReflected,
+        db.log[0].at == 0,
       })
 
   /// 確認でやめたら、項目はキューに残り、何も記録しない
@@ -653,6 +654,6 @@ module decisionQueue {
         db.queue == [],
         db.finalized == Set("gm-billing", "sl-release", "cc-migrate"),
         countFinalizedEvents(outbox) == 3,
-        pendingOperation(db) == Set(SnoozeUntil(64800)),
+        pendingOperation(db) == Set(SnoozeUntil({ option: TomorrowMorning, until: 64800 })),
       })
 }

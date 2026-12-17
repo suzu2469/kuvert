@@ -58,7 +58,7 @@ ActionFinalized は、監査ログの「確定」と同じトランザクショ�
 項目:   キュー → （確認待ち。項目はキューに残る）→ 猶予中 → 確定済み
                                                   ↘ スヌーズなら スヌーズ中 → キュー
                                        猶予中 → 取り消し → キュー（元の位置）
-返信:   未確認の下書き → プレビュー（確認ダイアログ）→ 確認済みの返信 → 猶予中の操作 → 確定した操作 OR 取り消した操作
+返信:   未確認の下書き → プレビュー（確認ダイアログ）→ 確認済みの操作 → 猶予中の操作 → 確定した操作 OR 取り消した操作
 監査ログの記録: 猶予中 → 確定 OR 取り消し（一度決まったら変わらない）。外部への反映は「まだ」のまま
 ```
 
@@ -88,13 +88,21 @@ operator と次のとおり合意した（すべておすすめの案）。仕�
 7. 取り込みは、キュー・猶予中・確定済み・スヌーズ中のどこかにある項目を足し直さない（取り込みの仕様で決める）。
 8. 「各サービスに反映する」の仕様は、外部へ送る段階で別に合意する。
 
+## 実装のときに直したこと
+
+Rust で書いたときに分かったことで、仕様と文書を先に直して検査を通し直した。判断と守る性質は変えていない。
+
+- 監査ログの記録に、猶予を始めた時刻（`at`）を足した。監査ログの画面の「時刻」に要る。
+- スヌーズの操作（`SnoozeUntil`）に、選んだ選択肢を足した。監査ログに「スヌーズ（明日の朝）」と出すため。
+- 確認済みの返信（`ConfirmedReply`）を、確認済みの操作（`ConfirmedAction`）と呼ぶことにした。承認・マージ・許可も同じ段階を通るため。
+
 ## Rust への対応（合意の後に書く人へ）
 
 | sstack | Rust |
 |---|---|
 | 制約付きの単純型 | newtype とスマートコンストラクタ。フィールドは非公開で、`parse` / `TryFrom` だけが作る（`ItemId`、`ReplyText`（空・空白だけを拒む）、`Percent`（0〜100））。値の決まった選択（取り消しの猶予 5・10・30 秒）は enum |
 | 選択肢（OR） | enum。`match` は `_` を書かずに全部の場合を並べる（`clippy::wildcard_enum_match_arm` を deny） |
-| ライフサイクル | 段階ごとの型。`UnconfirmedDraft` → `Preview` → `ConfirmedReply` → `PendingAction` → `FinalizedAction` / `UndoneAction`。遷移は前の段階の値を消費する関数（`fn confirm(preview: Preview) -> ConfirmedReply`）にし、確認済みの返信は `Preview` からしか作れない |
+| ライフサイクル | 段階ごとの型。`UnconfirmedDraft` → `Preview` → `ConfirmedAction` → `PendingAction` → `FinalizedAction` / `UndoneAction`。遷移は前の段階の値を消費する関数（`fn confirm(preview: Preview) -> ConfirmedAction`）にし、確認済みの操作は `Preview` からしか作れない（合意の時点では `ConfirmedReply`。承認・マージ・許可も同じ段階を通るので、実装のときに名前を直した） |
 | エラー | ワークフローごとに `Result<_, ChooseActionError>` などのエラーの enum。ドメインで `panic!`・`unwrap`・`expect` を使わない |
 | I/O は依存 | 現在時刻（`Clock`）、スヌーズの時刻（`ResolveSnoozeTime`）、再認証（`Reauthenticate`）、読み込みと保存は、ワークフローに引数で渡す（trait か関数）。ドメインのクレートは時計・HTTP・SQLite・GPUI に依存しない |
 | 境界の DTO | サンプルの JSON（`sample-data.js` の形）は infrastructure の serde の構造体。DTO → 未検証 → 検証済みのドメイン型（`TryFrom`）。ドメイン型に `Deserialize` を付けない |

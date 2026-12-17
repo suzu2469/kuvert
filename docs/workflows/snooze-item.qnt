@@ -53,7 +53,7 @@ module snoozeItem {
         | Err(error) => Err(error)
         | Ok(found) => match ensureSnoozable(found) {
           | Err(error) => Err(error)
-          | Ok(target) => Ok(startGrace(db, target, SnoozeUntil(resolve(command.option, now)), NoDialogNeeded, now))
+          | Ok(target) => Ok(startGrace(db, target, SnoozeUntil({ option: command.option, until: resolve(command.option, now) }), NoDialogNeeded, now))
         }
       }
     }

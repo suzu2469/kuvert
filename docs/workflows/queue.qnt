@@ -60,11 +60,12 @@ module queue {
   /// 操作の中身（Content）= なし OR 返信の本文 OR エージェントへの回答
   type Content = NoContent | ReplyBody(str) | AgentAnswers(int -> str)
 
-  /// 猶予中・確定済みの操作（Operation）= 型付きの操作と中身 OR スヌーズ（いつまで）
-  type Operation = Act({ kind: ActionKind, content: Content }) | SnoozeUntil(Time)
-
   /// スヌーズの選択肢（SnoozeOption）
   type SnoozeOption = InOneHour | Tonight | TomorrowMorning | NextWeek
+
+  /// 猶予中・確定済みの操作（Operation）= 型付きの操作と中身 OR スヌーズ（選んだ選択肢と、いつまで）。
+  /// 選択肢は監査ログに出すためだけに持つ（判断には使わない）
+  type Operation = Act({ kind: ActionKind, content: Content }) | SnoozeUntil({ option: SnoozeOption, until: Time })
 
   /// 設定で確認を外せる区分（ConfirmCategory）= エージェントへの回答 OR 片付け
   type Category = AgentCategory | HousekeepingCategory
@@ -106,6 +107,8 @@ module queue {
     state: EntryState,
     confirmation: Confirmation,
     reflection: Reflection,
+    // 猶予を始めた時刻（監査ログに出す）
+    at: Time,
     endsAt: Time,
   }
 
@@ -222,7 +225,7 @@ module queue {
       | NothingPending => { db: db, events: [] }
       | GraceRunning(p) =>
         val placed = match p.operation {
-          | SnoozeUntil(until) => { ...db, snoozed: db.snoozed.append({ item: p.item, until: until }) }
+          | SnoozeUntil(s) => { ...db, snoozed: db.snoozed.append({ item: p.item, until: s.until }) }
           | Act(_) => { ...db, finalized: db.finalized.union(Set(p.item.id)) }
         }
         {
@@ -253,6 +256,7 @@ module queue {
           state: EntryPending,
           confirmation: confirmation,
           reflection: NotReflected,
+          at: now,
           endsAt: endsAt,
         }),
       },
