@@ -29,6 +29,45 @@ jobs:
       - name: Check specs (Quint)
         run: python scripts/check-specs.py
 
+  # kuvert-hermes against a real Hermes (conformance/hermes/run.py): `hermes
+  # --cli chat` in tmux with its own HERMES_HOME, a scripted loopback model, and
+  # the probe answering every wait. No real LLM is called.
+  hermes-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        hermes: [v1.0.0, 2e63d5f963722790b3531d1160a843eeac4901a0]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.hermes }}
+          path: hermes-agent
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: tmux
+        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+      - name: Build the probe
+        run: cargo build --locked -p kuvert-hermes --features probe
+      - name: Hermes environment
+        run: hermes-agent/scripts/run-in-hermes-env python --version
+      - name: Conformance run
+        run: python3 conformance/hermes/run.py --hermes-checkout hermes-agent --out "$RUNNER_TEMP/conformance"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hermes-conformance-${{ matrix.hermes }}
+          path: |
+            ${{ runner.temp }}/conformance/summary.md
+            ${{ runner.temp }}/conformance/summary.json
+            ${{ runner.temp }}/conformance/error-*.txt
+            ${{ runner.temp }}/conformance/*.log
+          if-no-files-found: ignore
+
   windows:
     runs-on: windows-latest
     steps:
