@@ -8,7 +8,7 @@ Slack・Gmail・GitHub・Linear・AI エージェント（Claude Code、Hermes�
 
 1. 設定（`G` → `S`）の「API キー」に Anthropic と Linear のキーを入れる。キーは資格情報ストアにだけ保存され、画面には「設定済み」とだけ出る。Linear のキーがあると 60 秒ごとに通知を読む。
 2. 「提案」でモデルを選ぶ（既定は `claude-opus-5-5`）。
-3. Hermes を使うなら「Hermes と連携」をオンにし、`hermes` コマンドの場所を入れる（v1.0.0 以上）。出てきた Webhook の URL と secret を Hermes の `config.yaml` に書く:
+3. Hermes を使うなら「Hermes と連携」をオンにし、`hermes` コマンドの場所を入れる（v1.0.0 以上。Windows のデスクトップ版では、インストール先の `agent-payload\bin\hermes.exe`）。出てきた Webhook の URL と secret を、Hermes のホームにある `config.yaml` と `.env` に書く。Hermes のホームは、既定では `~/.hermes`、Windows のデスクトップ版では `%LOCALAPPDATA%\hermes`。書いたら Hermes を再起動する:
 
    ```yaml
    hooks:
@@ -16,7 +16,7 @@ Slack・Gmail・GitHub・Linear・AI エージェント（Claude Code、Hermes�
        - name: kuvert
          url: http://127.0.0.1:47821/hermes/events   # 設定に出る URL
          events: [on_session_prompt, on_session_prompt_settled, on_session_end, post_llm_call, api_request_error]
-         secret_env: KUVERT_HERMES_SECRET             # 設定に出る secret を ~/.hermes/.env に
+         secret_env: KUVERT_HERMES_SECRET             # 設定に出る secret を Hermes のホームの .env に
          timeout: 5
    ```
 
