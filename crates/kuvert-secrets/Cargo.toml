@@ -1,0 +1,11 @@
+[package]
+name = "kuvert-secrets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "kuvert's API keys in the OS credential store (Windows Credential Manager, macOS Keychain)"
+
+[dependencies]
+keyring = { version = "3", features = ["windows-native", "apple-native"] }
+thiserror = "2"
