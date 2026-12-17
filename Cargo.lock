@@ -3524,6 +3524,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuvert-claude"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "kuvert-core"
 version = "0.1.0"
 dependencies = [
