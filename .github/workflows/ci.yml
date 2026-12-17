@@ -27,8 +27,13 @@ jobs:
         run: cargo clippy --workspace --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
-      - name: Release build
-        run: cargo build --release --locked -p kuvert-app
+      - name: Installer (release build + Inno Setup)
+        run: ./scripts/package-windows.ps1 -Tag "ci-$($env:GITHUB_SHA.Substring(0, 7))"
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kuvert-windows-x64-setup
+          path: out/*.exe
 
   # macOS minutes bill at 10x on a private repo: one job, no packaging here.
   macos:

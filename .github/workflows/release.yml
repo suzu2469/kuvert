@@ -1,0 +1,106 @@
+name: Release
+
+# A pushed v* tag builds the macOS .dmg and the Windows setup .exe and
+# attaches both (plus SHA256SUMS.txt) to that tag's release, creating the
+# release if needed. Run it by hand with a tag that does not exist yet and
+# it only builds and uploads the installers as artifacts (dry run).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (an existing tag publishes; a new name is a dry run)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.m.outputs.tag }}
+      ref: ${{ steps.m.outputs.ref }}
+      publish: ${{ steps.m.outputs.publish }}
+    steps:
+      - id: m
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME; else tag=$INPUT_TAG; fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            publish=true; ref=refs/tags/$tag
+          else
+            publish=false; ref=$GITHUB_SHA
+          fi
+          echo "tag=$tag publish=$publish ref=$ref"
+          { echo "tag=$tag"; echo "ref=$ref"; echo "publish=$publish"; } >>"$GITHUB_OUTPUT"
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Installer
+        run: ./scripts/package-windows.ps1 -Tag "${{ needs.meta.outputs.tag }}"
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kuvert-${{ needs.meta.outputs.tag }}-windows-x64-setup
+          path: out/*.exe
+          if-no-files-found: error
+
+  macos:
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: kuvert.app and .dmg
+        run: scripts/package-macos.sh "${{ needs.meta.outputs.tag }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kuvert-${{ needs.meta.outputs.tag }}-macos-arm64
+          path: out/*.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: [meta, windows, macos]
+    if: needs.meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Attach to the release
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          sha256sum *.dmg *.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            pre=; case "$TAG" in *-*) pre=--prerelease ;; esac
+            gh release create "$TAG" --generate-notes $pre -R "$GITHUB_REPOSITORY"
+          fi
+          gh release upload "$TAG" *.dmg *.exe SHA256SUMS.txt --clobber -R "$GITHUB_REPOSITORY"
