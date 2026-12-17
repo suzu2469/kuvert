@@ -478,6 +478,7 @@ impl Kuvert {
                             .child(format!("{} · {}", n.reason, n.reference)),
                     ),
             )
+            .children(it.skipped().then(|| badge(&p, "後回し")))
             .child(
                 div()
                     .flex_none()

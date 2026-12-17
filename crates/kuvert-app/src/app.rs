@@ -180,6 +180,16 @@ impl Kuvert {
                 }
             },
         )];
+        // 作り直す is enabled once the correction is not blank.
+        subs.push(cx.subscribe_in(
+            &correction,
+            window,
+            |_: &mut Self, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         let weak = cx.entity().downgrade();
         subs.push(cx.intercept_keystrokes(move |ev, window, cx| {
             let handled = weak
