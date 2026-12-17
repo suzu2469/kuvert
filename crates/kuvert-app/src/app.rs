@@ -1,6 +1,6 @@
-//! The window's root view: holds the core state, turns keys and clicks into
-//! `Command`s, and owns the view-only state (text inputs, focus, the grace
-//! timer).
+//! The window's root view: holds the session (core state + workflows), turns
+//! keys and clicks into `Msg`s, and owns the view-only state (text inputs,
+//! focus, the clock).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -8,12 +8,49 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kuvert_core::{Body, Command, ItemId, Mode, Overlay, Sample, State, View};
+use kuvert_core::display::{Button, Tone, button_for_key};
+use kuvert_core::domain::answer_confirmation::ConfirmationAnswer;
+use kuvert_core::domain::queue::{
+    Awaiting, ConfirmCategory, ItemBody, Question, QuestionAnswer, SnoozeOption, Source,
+};
+use kuvert_core::domain::simple_types::{Grace, ItemId, Timestamp};
+use kuvert_core::domain::visible_items::Sort;
+use kuvert_core::sample::SampleData;
+use kuvert_core::session::{Menu, Mode, SampleReauth, Session, View};
 
 use crate::theme::{self, Pal};
 
+/// What a click or key asks for. Domain commands go to the session's
+/// workflows; the rest only move the screen.
+#[derive(Clone, Debug)]
+pub(crate) enum Msg {
+    Step(i32),
+    Open(ItemId),
+    Back,
+    SetFilter(Option<Source>),
+    SetSort(Sort),
+    SetQuery(String),
+    SetView(View),
+    /// An item button: an action (ChooseAction), the snooze menu, or open.
+    Press(Button),
+    /// The confirm dialog (AnswerConfirmation).
+    Confirm(ConfirmationAnswer),
+    /// A snooze menu row (SnoozeItem).
+    PickSnooze(SnoozeOption),
+    CloseMenu,
+    ShowKeys,
+    Undo,
+    Reconnect(Source),
+    SetConfirm(ConfirmCategory, bool),
+    SetGrace(Grace),
+    SetWriteBack(bool),
+    SetTone(Tone),
+    EditDraft(String),
+    Answer(usize, QuestionAnswer),
+}
+
 pub struct Kuvert {
-    pub(crate) core: Entity<State>,
+    pub(crate) core: Entity<Session>,
     started: Instant,
     pub(crate) focus: FocusHandle,
     pub(crate) search: Entity<InputState>,
@@ -21,7 +58,7 @@ pub struct Kuvert {
     pub(crate) free: HashMap<(ItemId, usize), Entity<TextareaState>>,
     g_at: Option<Instant>,
     pub(crate) dark: bool,
-    ticker: Option<Task<()>>,
+    _clock: Task<()>,
     exit_after: Option<Duration>,
     script: Vec<Keystroke>,
     _subs: Vec<Subscription>,
@@ -34,7 +71,8 @@ impl Kuvert {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         theme::apply(dark, cx);
-        let core = cx.new(|_| State::new(Sample::bundled()));
+        let sample = SampleData::bundled().expect("bundled sample.json parses");
+        let core = cx.new(|_| Session::new(sample));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("絞り込む"));
         let mut subs = vec![cx.subscribe_in(
             &search,
@@ -42,7 +80,7 @@ impl Kuvert {
             |this: &mut Self, state, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let q = state.read(cx).value().to_string();
-                    this.send(Command::SetQuery(q), window, cx);
+                    this.send(Msg::SetQuery(q), window, cx);
                 }
             },
         )];
@@ -71,7 +109,7 @@ impl Kuvert {
             free: HashMap::new(),
             g_at: None,
             dark,
-            ticker: None,
+            _clock: Self::start_clock(cx),
             exit_after,
             script,
             _subs: subs,
@@ -79,64 +117,100 @@ impl Kuvert {
     }
 
     /// The sample clock: the sample's "now" plus time since launch.
-    pub(crate) fn now_ms(&self, cx: &App) -> u64 {
-        self.core.read(cx).sample_now() + self.started.elapsed().as_millis() as u64
+    pub(crate) fn now(&self, cx: &App) -> Timestamp {
+        self.core
+            .read(cx)
+            .sample_now()
+            .plus_millis(self.started.elapsed().as_millis() as u64)
     }
 
     pub(crate) fn pal(&self) -> Pal {
         theme::pal(self.dark)
     }
 
-    pub(crate) fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.now_ms(cx);
+    pub(crate) fn send(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.now(cx);
         let refocus = matches!(
-            cmd,
-            Command::ConfirmOk
-                | Command::Cancel
-                | Command::PickSnooze(_)
-                | Command::Undo
-                | Command::Back
-                | Command::Open(_)
-                | Command::Step(_)
-                | Command::SetFilter(_)
-                | Command::SetView(_)
-        ) || matches!(cmd, Command::Run(_));
-        self.core.update(cx, |s, _| s.dispatch(cmd, now));
+            msg,
+            Msg::Confirm(_)
+                | Msg::CloseMenu
+                | Msg::PickSnooze(_)
+                | Msg::Undo
+                | Msg::Back
+                | Msg::Open(_)
+                | Msg::Step(_)
+                | Msg::SetFilter(_)
+                | Msg::SetView(_)
+                | Msg::Press(_)
+        );
+        self.core.update(cx, |s, _| {
+            // Workflow failures change nothing (the spec's failureSavesNothing);
+            // the screen already shows why (disabled button, no dialog).
+            match msg {
+                Msg::Step(d) => s.step(d),
+                Msg::Open(id) => s.open(&id),
+                Msg::Back => s.back(),
+                Msg::SetFilter(f) => s.set_filter(f),
+                Msg::SetSort(sort) => s.set_sort(sort),
+                Msg::SetQuery(q) => s.set_query(q),
+                Msg::SetView(v) => s.set_view(v),
+                Msg::Press(Button::Act(kind)) => {
+                    let _ = s.choose_action(kind, &now);
+                }
+                Msg::Press(Button::Snooze) => s.open_snooze_menu(),
+                // Opening the source page is outside the queue (as the mock).
+                Msg::Press(Button::Open) => {}
+                Msg::Confirm(answer) => {
+                    let _ = s.answer_confirmation(answer, &now);
+                }
+                Msg::PickSnooze(option) => {
+                    let _ = s.snooze(option, &now);
+                }
+                Msg::CloseMenu => s.close_menu(),
+                Msg::ShowKeys => s.show_keys(),
+                Msg::Undo => {
+                    let _ = s.undo(&now);
+                }
+                Msg::Reconnect(source) => {
+                    let _ = s.reconnect(source, &SampleReauth);
+                }
+                Msg::SetConfirm(cat, on) => s.set_confirm(cat, on),
+                Msg::SetGrace(g) => s.set_grace(g),
+                Msg::SetWriteBack(on) => s.set_write_back(on),
+                Msg::SetTone(t) => s.set_tone(t),
+                Msg::EditDraft(text) => s.edit_draft(text),
+                Msg::Answer(q, answer) => s.answer_question(q, answer),
+            }
+        });
         if refocus && !self.typing(window, cx) {
             self.focus.focus(window, cx);
-        }
-        if self.core.read(cx).pending().is_some() && self.ticker.is_none() {
-            self.start_ticker(cx);
         }
         cx.notify();
     }
 
-    /// Counts the undo window down and finalizes it (Tick) when it runs out.
-    fn start_ticker(&mut self, cx: &mut Context<Self>) {
-        self.ticker = Some(
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(200))
-                        .await;
-                    let more = this
-                        .update(cx, |this, cx| {
-                            let now = this.now_ms(cx);
-                            this.core.update(cx, |s, _| s.dispatch(Command::Tick, now));
+    /// The app's clock: finalizes an expired undo window and wakes snoozed
+    /// items (FinalizePendingAction, WakeSnoozedItems), and redraws the toast
+    /// countdown.
+    fn start_clock(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let now = this.now(cx);
+                        let changed = this.core.update(cx, |s, _| s.tick(&now));
+                        if changed || this.core.read(cx).pending().is_some() {
                             cx.notify();
-                            let more = this.core.read(cx).pending().is_some();
-                            if !more {
-                                this.ticker = None;
-                            }
-                            more
-                        })
-                        .unwrap_or(false);
-                    if !more {
-                        break;
-                    }
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
                 }
-            }),
-        );
+            }
+        })
     }
 
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -170,7 +244,7 @@ impl Kuvert {
             |this: &mut Self, state, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let v = state.read(cx).value().to_string();
-                    this.send(Command::EditDraft(v), window, cx);
+                    this.send(Msg::EditDraft(v), window, cx);
                 }
             },
         );
@@ -198,7 +272,7 @@ impl Kuvert {
             move |this: &mut Self, state, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let text = state.read(cx).value().to_string();
-                    this.send(Command::FreeText { q, text }, window, cx);
+                    this.send(Msg::Answer(q, QuestionAnswer::Write(text)), window, cx);
                 }
             },
         );
@@ -226,13 +300,13 @@ impl Kuvert {
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        self.send(Command::SetQuery(String::new()), window, cx);
+        self.send(Msg::SetQuery(String::new()), window, cx);
     }
 
     pub(crate) fn reset_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        self.send(Command::SetQuery(String::new()), window, cx);
-        self.send(Command::SetFilter(None), window, cx);
+        self.send(Msg::SetQuery(String::new()), window, cx);
+        self.send(Msg::SetFilter(None), window, cx);
     }
 
     /// Enter in an open item: into the draft, else the first free answer.
@@ -240,14 +314,14 @@ impl Kuvert {
         let Some(it) = self.core.read(cx).current().cloned() else {
             return;
         };
-        let target = match &it.body {
-            Body::Thread { draft, .. } | Body::Mail { draft, .. } => {
-                Some(self.draft_input(&it.id, &draft.text, window, cx))
+        let target = match it.body() {
+            ItemBody::Thread { draft, .. } | ItemBody::Mail { draft, .. } => {
+                Some(self.draft_input(it.id(), draft.text(), window, cx))
             }
-            Body::Clarify { questions } => questions
+            ItemBody::Clarify { questions } => questions
                 .iter()
-                .position(|q| matches!(q, kuvert_core::Question::Free { .. }))
-                .map(|q| self.free_input(&it.id, q, window, cx)),
+                .position(|q| matches!(q, Question::Free { .. }))
+                .map(|q| self.free_input(it.id(), q, window, cx)),
             _ => None,
         };
         if let Some(t) = target {
@@ -273,31 +347,40 @@ impl Kuvert {
         let s = self.core.read(cx);
         let (view, mode) = (s.view(), s.mode());
         let current = s.current().cloned();
+        let dialog = matches!(s.db().awaiting(), Awaiting::Showing(_));
+        let menu = s.menu().clone();
+        let snooze_options: Vec<SnoozeOption> = s
+            .snooze_options(self.now(cx))
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
 
-        match s.overlay().clone() {
-            Overlay::None => {}
-            Overlay::Confirm { .. } => {
-                match key {
-                    "escape" => self.send(Command::Cancel, window, cx),
-                    "enter" => self.send(Command::ConfirmOk, window, cx),
-                    _ => {}
+        if dialog {
+            match key {
+                "escape" => self.send(Msg::Confirm(ConfirmationAnswer::Cancel), window, cx),
+                "enter" => self.send(Msg::Confirm(ConfirmationAnswer::Proceed), window, cx),
+                _ => {}
+            }
+            return true;
+        }
+        match menu {
+            Menu::Closed => {}
+            Menu::Snooze(_) => {
+                if key == "escape" {
+                    self.send(Msg::CloseMenu, window, cx);
+                } else if let Some(option) = key
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| snooze_options.get(i))
+                {
+                    self.send(Msg::PickSnooze(*option), window, cx);
                 }
                 return true;
             }
-            Overlay::Snooze { .. } => {
-                match key {
-                    "escape" => self.send(Command::Cancel, window, cx),
-                    "1" | "2" | "3" | "4" => {
-                        let i = key.parse::<usize>().unwrap_or(1) - 1;
-                        self.send(Command::PickSnooze(i), window, cx);
-                    }
-                    _ => {}
-                }
-                return true;
-            }
-            Overlay::Keys => {
+            Menu::Keys => {
                 if matches!(key, "escape" | "enter") {
-                    self.send(Command::Cancel, window, cx);
+                    self.send(Msg::CloseMenu, window, cx);
                 }
                 return true;
             }
@@ -305,9 +388,9 @@ impl Kuvert {
 
         if key == "enter" && cmd && view == View::Queue {
             if let Some(it) = &current
-                && let Some(&a) = it.actions.first()
+                && let Some(b) = button_for_key(it, 'a')
             {
-                self.send(Command::Run(a), window, cx);
+                self.send(Msg::Press(b), window, cx);
             }
             return true;
         }
@@ -336,7 +419,7 @@ impl Kuvert {
             }
             if key == "escape" {
                 if view == View::Queue && mode == Mode::Detail {
-                    self.send(Command::Back, window, cx);
+                    self.send(Msg::Back, window, cx);
                 }
                 return true;
             }
@@ -351,7 +434,7 @@ impl Kuvert {
                     _ => None,
                 };
                 if let Some(v) = dest {
-                    self.send(Command::SetView(v), window, cx);
+                    self.send(Msg::SetView(v), window, cx);
                 }
                 return true;
             }
@@ -361,11 +444,11 @@ impl Kuvert {
                     return true;
                 }
                 "?" => {
-                    self.send(Command::ShowKeys, window, cx);
+                    self.send(Msg::ShowKeys, window, cx);
                     return true;
                 }
                 "z" => {
-                    self.send(Command::Undo, window, cx);
+                    self.send(Msg::Undo, window, cx);
                     return true;
                 }
                 _ => {}
@@ -374,16 +457,16 @@ impl Kuvert {
                 return false;
             }
             if ch == "j" || key == "down" {
-                self.send(Command::Step(1), window, cx);
+                self.send(Msg::Step(1), window, cx);
                 return true;
             }
             if ch == "k" || key == "up" {
-                self.send(Command::Step(-1), window, cx);
+                self.send(Msg::Step(-1), window, cx);
                 return true;
             }
             if ch == "/" {
                 if mode == Mode::Detail {
-                    self.send(Command::Back, window, cx);
+                    self.send(Msg::Back, window, cx);
                 }
                 self.focus_search(window, cx);
                 return true;
@@ -391,18 +474,18 @@ impl Kuvert {
             let Some(it) = current else { return false };
             if key == "enter" {
                 if mode == Mode::List {
-                    self.send(Command::Open(it.id.clone()), window, cx);
+                    self.send(Msg::Open(it.id().clone()), window, cx);
                 } else {
                     self.focus_field(window, cx);
                 }
                 return true;
             }
             if ch == "r" {
-                if let Some(d) = it.body.draft() {
+                if let Some(d) = it.draft() {
                     if mode == Mode::List {
-                        self.send(Command::Open(it.id.clone()), window, cx);
+                        self.send(Msg::Open(it.id().clone()), window, cx);
                     }
-                    let e = self.draft_input(&it.id, &d.text, window, cx);
+                    let e = self.draft_input(it.id(), d.text(), window, cx);
                     e.update(cx, |s, cx| s.focus(window, cx));
                     return true;
                 }
@@ -411,8 +494,8 @@ impl Kuvert {
             let Some(c) = ch.chars().next() else {
                 return false;
             };
-            if let Some(a) = it.action_for_key(c) {
-                self.send(Command::Run(a), window, cx);
+            if let Some(b) = button_for_key(&it, c) {
+                self.send(Msg::Press(b), window, cx);
                 return true;
             }
             false

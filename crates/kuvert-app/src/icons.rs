@@ -149,13 +149,38 @@ impl AssetSource for Assets {
 mod tests {
     #[test]
     fn every_source_and_action_icon_exists() {
-        for s in kuvert_core::SourceId::ALL {
-            assert!(super::svg(s.spec().icon).is_some(), "{}", s.spec().icon);
+        use kuvert_core::display::{Button, button_text, source_text};
+        use kuvert_core::domain::queue::{ActionKind, Source};
+        for s in Source::ALL {
+            assert!(
+                super::svg(source_text(s).icon).is_some(),
+                "{}",
+                source_text(s).icon
+            );
         }
-        for name in [
-            "check", "x", "clock", "archive", "undo", "send", "thumb", "merge", "progress",
-            "refresh", "done", "external", "alert",
-        ] {
+        let kinds = [
+            ActionKind::Approve,
+            ActionKind::Merge,
+            ActionKind::SendReply,
+            ActionKind::React,
+            ActionKind::Allow,
+            ActionKind::Deny,
+            ActionKind::AllowForSession,
+            ActionKind::AnswerAgent,
+            ActionKind::SetStatus,
+            ActionKind::Rerun,
+            ActionKind::MarkDone,
+            ActionKind::Archive,
+            ActionKind::ArchiveAll,
+        ];
+        let buttons = kinds
+            .into_iter()
+            .map(Button::Act)
+            .chain([Button::Snooze, Button::Open]);
+        for name in buttons
+            .filter_map(|b| button_text(b).icon)
+            .chain(["undo", "alert"])
+        {
             assert!(super::svg(name).is_some(), "{name}");
         }
     }

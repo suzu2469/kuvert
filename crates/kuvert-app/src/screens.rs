@@ -1,16 +1,23 @@
 //! Sidebar and the four views: queue (list, then one item), audit log,
-//! inflow metrics and settings. Everything reads from the core state.
+//! inflow metrics and settings. Everything reads from the session.
 
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kuvert_core::time::{fmt_long, fmt_short, hm, wait_text};
-use kuvert_core::{
-    Body, Command, ConfirmCat, Item, LogState, Mode, Question, Setting, Settings, Sort, SourceId,
-    SourceState, State, Tone, View,
+use kuvert_core::display::{
+    Button, InflowPage, Tone, button_label, button_text, buttons, confirm_category_label,
+    edit_count, is_ready, key_for, share_text, source_text, verb,
 };
+use kuvert_core::domain::queue::{
+    ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer, Reflection,
+    Source, unanswered_count,
+};
+use kuvert_core::domain::simple_types::{Grace, Timestamp};
+use kuvert_core::domain::visible_items::Sort;
+use kuvert_core::session::{Mode, Session, View};
+use kuvert_core::time::{fmt_long, fmt_short, hm, wait_text};
 
-use crate::app::Kuvert;
+use crate::app::{Kuvert, Msg};
 use crate::theme::{MONO, Pal, TEXT_2XL, TEXT_BASE, TEXT_CAPTION, TEXT_LG, TEXT_SM};
 use crate::ui::{
     Variant, badge, block_title, btn_key, button, icon, icon_button, kbd, section_title, segment,
@@ -45,13 +52,17 @@ fn meta(p: &Pal, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+fn ms(t: Timestamp) -> u64 {
+    t.millis()
+}
+
 impl Kuvert {
     fn on(
         &self,
-        cmd: Command,
+        msg: Msg,
         cx: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |this, _: &ClickEvent, window, cx| this.send(cmd.clone(), window, cx))
+        cx.listener(move |this, _: &ClickEvent, window, cx| this.send(msg.clone(), window, cx))
     }
 
     /// Create the text inputs the open item shows (they need `&mut`).
@@ -63,14 +74,14 @@ impl Kuvert {
         let Some(it) = s.current().cloned() else {
             return;
         };
-        match &it.body {
-            Body::Thread { draft, .. } | Body::Mail { draft, .. } => {
-                self.draft_input(&it.id, &draft.text, window, cx);
+        match it.body() {
+            ItemBody::Thread { draft, .. } | ItemBody::Mail { draft, .. } => {
+                self.draft_input(it.id(), draft.text(), window, cx);
             }
-            Body::Clarify { questions } => {
+            ItemBody::Clarify { questions } => {
                 for (q, question) in questions.iter().enumerate() {
                     if matches!(question, Question::Free { .. }) {
-                        self.free_input(&it.id, q, window, cx);
+                        self.free_input(it.id(), q, window, cx);
                     }
                 }
             }
@@ -127,7 +138,7 @@ impl Kuvert {
             (View::Metrics, "nav-metrics", "chart", "流入", None),
             (View::Settings, "nav-settings", "settings", "設定", None),
         ];
-        let broken: Vec<SourceId> = s.broken_sources().map(|x| x.id).collect();
+        let broken = s.broken_sources();
         div()
             .flex()
             .flex_col()
@@ -154,9 +165,9 @@ impl Kuvert {
                 |(v, id, ic, label, count)| {
                     let on = view == v && (v != View::Queue || filter.is_none());
                     let click = if v == View::Queue {
-                        self.on(Command::SetFilter(None), cx)
+                        self.on(Msg::SetFilter(None), cx)
                     } else {
-                        self.on(Command::SetView(v), cx)
+                        self.on(Msg::SetView(v), cx)
                     };
                     nav(id, ic, label, on, count, false).on_click(click)
                 },
@@ -175,18 +186,18 @@ impl Kuvert {
                             .text_color(p.muted)
                             .child("ソース"),
                     )
-                    .children(SourceId::ALL.map(|src| {
-                        let spec = src.spec();
+                    .children(Source::ALL.map(|src| {
+                        let text = source_text(src);
                         let on = view == View::Queue && filter == Some(src);
                         nav(
-                            spec.icon,
-                            spec.icon,
-                            spec.name,
+                            text.icon,
+                            text.icon,
+                            text.name,
                             on,
                             Some(s.count(Some(src))),
                             broken.contains(&src),
                         )
-                        .on_click(self.on(Command::SetFilter(Some(src)), cx))
+                        .on_click(self.on(Msg::SetFilter(Some(src)), cx))
                     })),
             )
             .child(
@@ -205,8 +216,7 @@ impl Kuvert {
                         ),
                     )
                     .child(
-                        icon_button("keys", &p, "keyboard")
-                            .on_click(self.on(Command::ShowKeys, cx)),
+                        icon_button("keys", &p, "keyboard").on_click(self.on(Msg::ShowKeys, cx)),
                     ),
             )
     }
@@ -228,21 +238,23 @@ impl Kuvert {
 
     // ---------- queue: list ----------
 
-    fn list(&self, s: &State, cx: &Context<Self>) -> Div {
+    fn list(&self, s: &Session, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let xs = s.visible();
         let sel = s.selected().cloned();
         let sort = s.sort();
         let sorts = [
-            (Sort::New, "新しい順"),
-            (Sort::Old, "古い順"),
-            (Sort::Source, "ソース別"),
+            (Sort::HermesFirst, "Hermes 優先"),
+            (Sort::Newest, "新しい順"),
+            (Sort::Oldest, "古い順"),
+            (Sort::BySource, "ソース別"),
         ];
+        let now = ms(s.sample_now());
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last = None;
         for it in &xs {
-            if sort == Sort::Source && last != Some(it.source) {
-                last = Some(it.source);
+            if sort == Sort::BySource && last != Some(it.source()) {
+                last = Some(it.source());
                 rows.push(
                     div()
                         .px(px(12.))
@@ -251,17 +263,17 @@ impl Kuvert {
                         .text_size(px(TEXT_SM))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.muted)
-                        .child(it.source.spec().name)
+                        .child(source_text(it.source()).name)
                         .into_any_element(),
                 );
             }
             rows.push(
-                self.row(it, sel.as_ref() == Some(&it.id), s.sample_now(), cx)
+                self.row(it, sel.as_ref() == Some(it.id()), now, cx)
                     .into_any_element(),
             );
         }
         let empty = xs.is_empty().then(|| {
-            if s.items().is_empty() {
+            if s.db().queue().is_empty() {
                 div()
                     .flex()
                     .flex_col()
@@ -278,7 +290,7 @@ impl Kuvert {
                     .when(s.processed() > 0, |d| {
                         d.child(meta(
                             &p,
-                            format!("{} 件を処理 · {}", s.processed(), hm(self.now_ms(cx))),
+                            format!("{} 件を処理 · {}", s.processed(), hm(ms(self.now(cx)))),
                         ))
                     })
             } else {
@@ -317,8 +329,7 @@ impl Kuvert {
                         ),
                     )
                     .child(segmented(&p).children(sorts.map(|(k, label)| {
-                        segment(label, &p, label, sort == k)
-                            .on_click(self.on(Command::SetSort(k), cx))
+                        segment(label, &p, label, sort == k).on_click(self.on(Msg::SetSort(k), cx))
                     }))),
             )
             .child(
@@ -329,10 +340,11 @@ impl Kuvert {
                     .flex_1()
                     .overflow_y_scroll()
                     .children(s.banners().into_iter().map(|src| {
-                        let (since, error) = match &src.state {
-                            SourceState::Auth { since, error } => (*since, error.clone()),
-                            SourceState::Ok => (0, String::new()),
+                        let (since, error) = match s.db().sources().get(src) {
+                            Connection::NeedsReauth(o) => (ms(o.since), o.error.clone()),
+                            Connection::Connected => (0, String::new()),
                         };
+                        let text = source_text(src);
                         div()
                             .mx(px(16.))
                             .mt(px(12.))
@@ -353,21 +365,22 @@ impl Kuvert {
                                     .flex_wrap()
                                     .items_baseline()
                                     .gap_x(px(12.))
-                                    .child(div().font_weight(FontWeight::MEDIUM).child(format!(
-                                        "{} から取得できません",
-                                        src.id.spec().name
-                                    )))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(format!("{} から取得できません", text.name)),
+                                    )
                                     .child(meta(&p, format!("{} から · {}", hm(since), error))),
                             )
                             .child(
                                 button(
-                                    SharedString::from(format!("reconnect-{}", src.id.spec().icon)),
+                                    SharedString::from(format!("reconnect-{}", text.icon)),
                                     &p,
                                     Variant::Secondary,
                                     false,
                                 )
                                 .child("再接続")
-                                .on_click(self.on(Command::Reconnect(src.id), cx)),
+                                .on_click(self.on(Msg::Reconnect(src), cx)),
                             )
                     }))
                     .child(
@@ -387,8 +400,9 @@ impl Kuvert {
     fn row(&self, it: &Item, selected: bool, now: u64, cx: &Context<Self>) -> Stateful<Div> {
         let p = self.pal();
         let hover = p.hover;
+        let n = it.notice();
         div()
-            .id(SharedString::from(it.id.0.clone()))
+            .id(SharedString::from(it.id().as_str().to_string()))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -397,9 +411,9 @@ impl Kuvert {
             .rounded(px(10.))
             .when(selected, |d| d.bg(p.selected))
             .when(!selected, |d| d.hover(move |st| st.bg(hover)))
-            .on_click(self.on(Command::Open(it.id.clone()), cx))
+            .on_click(self.on(Msg::Open(it.id().clone()), cx))
             .child(icon(
-                it.source.spec().icon,
+                source_text(it.source()).icon,
                 16.,
                 if selected { p.ink } else { p.muted },
             ))
@@ -415,7 +429,7 @@ impl Kuvert {
                             .max_w(relative(0.7))
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(it.title.clone()),
+                            .child(n.title.clone()),
                     )
                     .child(
                         div()
@@ -424,7 +438,7 @@ impl Kuvert {
                             .truncate()
                             .text_size(px(TEXT_SM))
                             .text_color(p.muted)
-                            .child(format!("{} · {}", it.reason, it.r#ref)),
+                            .child(format!("{} · {}", n.reason, n.reference)),
                     ),
             )
             .child(
@@ -432,20 +446,22 @@ impl Kuvert {
                     .flex_none()
                     .text_size(px(TEXT_SM))
                     .text_color(p.muted)
-                    .child(fmt_short(it.at, now)),
+                    .child(fmt_short(ms(it.received_at()), now)),
             )
     }
 
     // ---------- queue: one item ----------
 
-    fn detail(&self, s: &State, cx: &Context<Self>) -> Div {
+    fn detail(&self, s: &Session, cx: &Context<Self>) -> Div {
         let p = self.pal();
-        let it = s.current().expect("detail has an item");
-        let now = s.sample_now();
+        let Some(it) = s.current() else {
+            return div();
+        };
+        let now = ms(s.sample_now());
         let (i, n) = s.position().unwrap_or((1, 1));
-        let src = it.source.spec();
+        let src = source_text(it.source());
         let mut crumbs = vec![src.name.to_string()];
-        crumbs.extend(it.crumbs.iter().cloned());
+        crumbs.extend(it.notice().crumbs.iter().cloned());
         let last = crumbs.len() - 1;
         let crumb_row = div()
             .flex()
@@ -474,11 +490,11 @@ impl Kuvert {
                     .gap(px(4.))
                     .pl(px(12.))
                     .pr(px(16.))
-                    .child(icon_button("back", &p, "left").on_click(self.on(Command::Back, cx)))
+                    .child(icon_button("back", &p, "left").on_click(self.on(Msg::Back, cx)))
                     .child(crumb_row)
                     .child(meta(&p, format!("{i} / {n}")).mr(px(4.)))
-                    .child(icon_button("prev", &p, "up").on_click(self.on(Command::Step(-1), cx)))
-                    .child(icon_button("next", &p, "down").on_click(self.on(Command::Step(1), cx))),
+                    .child(icon_button("prev", &p, "up").on_click(self.on(Msg::Step(-1), cx)))
+                    .child(icon_button("next", &p, "down").on_click(self.on(Msg::Step(1), cx))),
             )
             .child(
                 div()
@@ -511,7 +527,7 @@ impl Kuvert {
                                                     .text_size(px(TEXT_2XL))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .line_height(relative(1.38))
-                                                    .child(it.title.clone()),
+                                                    .child(it.notice().title.clone()),
                                             )
                                             .child(
                                                 div()
@@ -520,9 +536,12 @@ impl Kuvert {
                                                     .items_center()
                                                     .gap(px(8.))
                                                     .child(icon(src.icon, 16., p.ink))
-                                                    .child(it.why.clone())
+                                                    .child(it.notice().why.clone())
                                                     .child(div().text_color(p.muted).child(
-                                                        format!("· {}", wait_text(it.at, now)),
+                                                        format!(
+                                                            "· {}",
+                                                            wait_text(ms(it.received_at()), now)
+                                                        ),
                                                     )),
                                             )
                                             .child(self.actions(it, cx)),
@@ -538,9 +557,10 @@ impl Kuvert {
         let p = self.pal();
         let mut main: Vec<AnyElement> = Vec::new();
         let mut tail: Vec<AnyElement> = Vec::new();
-        for (k, &a) in it.actions.iter().enumerate() {
-            let spec = a.spec();
-            let variant = if spec.external || spec.quiet {
+        for (k, b) in buttons(it).into_iter().enumerate() {
+            let text = button_text(b);
+            let external = b == Button::Open;
+            let variant = if external || text.quiet {
                 Variant::Ghost
             } else if k == 0 {
                 Variant::Primary
@@ -552,23 +572,28 @@ impl Kuvert {
                 Variant::Secondary => p.ink,
                 Variant::Ghost => p.ink2,
             };
-            let disabled = !it.ready(a);
-            let b = button(spec.verb.to_string() + spec.label, &p, variant, disabled)
-                .children(spec.icon.map(|ic| icon(ic, 16., fg)))
-                .child(it.action_label(a).to_string())
-                .children(it.key_for(a).map(|c| btn_key(c, fg)))
-                .when(!disabled, |b| b.on_click(self.on(Command::Run(a), cx)))
-                .into_any_element();
-            if spec.external {
-                tail.push(b);
-            } else if spec.quiet {
-                tail.insert(0, b);
+            let disabled = !is_ready(it, b);
+            let el = button(
+                SharedString::from(format!("btn-{b:?}")),
+                &p,
+                variant,
+                disabled,
+            )
+            .children(text.icon.map(|ic| icon(ic, 16., fg)))
+            .child(button_label(it, b))
+            .children(key_for(it, b).map(|c| btn_key(c, fg)))
+            .when(!disabled, |el| el.on_click(self.on(Msg::Press(b), cx)))
+            .into_any_element();
+            if external {
+                tail.push(el);
+            } else if text.quiet {
+                tail.insert(0, el);
             } else {
-                main.push(b);
+                main.push(el);
             }
         }
-        if it.body.questions().is_some() {
-            let left = it.unanswered();
+        if !it.questions().is_empty() {
+            let left = unanswered_count(it);
             main.insert(
                 1.min(main.len()),
                 meta(
@@ -621,12 +646,12 @@ impl Kuvert {
                 .text_size(px(TEXT_CAPTION))
         };
         let mut out = Vec::new();
-        match &it.body {
-            Body::Permission { message, command } => {
+        match it.body() {
+            ItemBody::Permission { message, command } => {
                 out.push(
                     div()
                         .line_height(relative(1.65))
-                        .child(message.clone())
+                        .child(message.for_display().to_string())
                         .into_any_element(),
                 );
                 out.push(block(
@@ -638,12 +663,12 @@ impl Kuvert {
                         .bg(p.subtle)
                         .font_family(MONO)
                         .text_size(px(TEXT_CAPTION))
-                        .child(command.clone())
+                        .child(command.for_display().to_string())
                         .into_any_element(),
                 ));
             }
-            Body::Review { body, files } => {
-                out.push(block("本文", quote(body)));
+            ItemBody::Review { body, files } => {
+                out.push(block("本文", quote(body.for_display())));
                 out.push(block(
                     "変更したファイル",
                     div()
@@ -658,8 +683,13 @@ impl Kuvert {
                         .into_any_element(),
                 ));
             }
-            Body::Issue { body, .. } | Body::Merge { body } => out.push(block("本文", quote(body))),
-            Body::Ci { checks, more } => {
+            ItemBody::Issue { body, .. } | ItemBody::MergeReady { body } => {
+                out.push(block("本文", quote(body.for_display())))
+            }
+            ItemBody::Ci {
+                checks,
+                more_passed,
+            } => {
                 out.push(block(
                     "チェック",
                     div()
@@ -668,27 +698,27 @@ impl Kuvert {
                         .children(checks.iter().map(|c| {
                             list_row()
                                 .child(icon(
-                                    if c.ok { "check" } else { "x" },
+                                    if c.passed { "check" } else { "x" },
                                     16.,
-                                    if c.ok { p.muted } else { p.danger },
+                                    if c.passed { p.muted } else { p.danger },
                                 ))
                                 .child(c.name.clone())
                                 .children(
                                     c.note.clone().map(|n| div().text_color(p.muted).child(n)),
                                 )
                         }))
-                        .when(*more > 0, |d| {
+                        .when(*more_passed > 0, |d| {
                             d.child(
                                 list_row()
                                     .text_color(p.muted)
                                     .child(icon("check", 16., p.muted))
-                                    .child(format!("ほか {more} 件成功")),
+                                    .child(format!("ほか {more_passed} 件成功")),
                             )
                         })
                         .into_any_element(),
                 ));
             }
-            Body::Bundle { threads } => {
+            ItemBody::Bundle { threads } => {
                 out.push(block(
                     "スレッド",
                     div()
@@ -699,21 +729,21 @@ impl Kuvert {
                                 .justify_between()
                                 .border_b_1()
                                 .border_color(p.border_subtle)
-                                .child(t.subject.clone())
-                                .child(div().text_color(p.muted).child(fmt_short(t.at, now)))
+                                .child(t.subject.for_display().to_string())
+                                .child(div().text_color(p.muted).child(fmt_short(ms(t.at), now)))
                         }))
                         .into_any_element(),
                 ));
             }
-            Body::Thread { msgs, .. } | Body::Mail { msgs, .. } => {
-                let last = msgs.len().saturating_sub(1);
+            ItemBody::Thread { messages, draft } | ItemBody::Mail { messages, draft } => {
+                let last = messages.len().saturating_sub(1);
                 out.push(block(
                     "スレッド",
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .children(msgs.iter().enumerate().map(|(k, m)| {
+                        .children(messages.iter().enumerate().map(|(k, m)| {
                             div()
                                 .flex()
                                 .flex_col()
@@ -729,19 +759,21 @@ impl Kuvert {
                                                 .child(m.from.clone()),
                                         )
                                         .child(
-                                            div().text_color(p.muted).child(fmt_long(m.at, now)),
+                                            div()
+                                                .text_color(p.muted)
+                                                .child(fmt_long(ms(m.at), now)),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .line_height(relative(1.65))
                                         .when(k < last, |d| d.text_color(p.ink2))
-                                        .child(m.text.clone()),
+                                        .child(m.text.for_display().to_string()),
                                 )
                         }))
                         .into_any_element(),
                 ));
-                let edits = it.edit_count();
+                let edits = edit_count(draft);
                 out.push(
                     div()
                         .flex()
@@ -764,11 +796,11 @@ impl Kuvert {
                                     },
                                 )),
                         )
-                        .children(self.drafts.get(&it.id).map(Textarea::new))
+                        .children(self.drafts.get(it.id()).map(Textarea::new))
                         .into_any_element(),
                 );
             }
-            Body::Clarify { questions } => {
+            ItemBody::Clarify { questions } => {
                 for (q, question) in questions.iter().enumerate() {
                     let legend = div()
                         .font_weight(FontWeight::MEDIUM)
@@ -792,7 +824,7 @@ impl Kuvert {
                                     .cursor_pointer()
                                     .when(on, |d| d.bg(p.selected))
                                     .when(!on, |d| d.hover(move |st| st.bg(hover)))
-                                    .on_click(self.on(Command::Choose { q, choice: c }, cx))
+                                    .on_click(self.on(Msg::Answer(q, QuestionAnswer::Pick(c)), cx))
                                     .child(
                                         div()
                                             .flex()
@@ -823,7 +855,7 @@ impl Kuvert {
                             .flex_col()
                             .gap(px(4.))
                             .child(legend)
-                            .children(self.free.get(&(it.id.clone(), q)).map(Textarea::new)),
+                            .children(self.free.get(&(it.id().clone(), q)).map(Textarea::new)),
                     };
                     out.push(field.into_any_element());
                 }
@@ -835,10 +867,14 @@ impl Kuvert {
     fn props(&self, it: &Item, now: u64) -> Div {
         let p = self.pal();
         let mut rows = vec![
-            ("ソース".to_string(), it.source.spec().name.to_string()),
-            ("受信".to_string(), fmt_long(it.at, now)),
+            (
+                "ソース".to_string(),
+                source_text(it.source()).name.to_string(),
+            ),
+            ("受信".to_string(), fmt_long(ms(it.received_at()), now)),
         ];
-        rows.extend(it.props.iter().cloned());
+        rows.extend(it.notice().props.iter().cloned());
+        let destructive = it.destructive().map(|d| d.as_str().to_string());
         div()
             .flex()
             .flex_col()
@@ -850,7 +886,7 @@ impl Kuvert {
             .border_color(p.border)
             .text_size(px(TEXT_CAPTION))
             .children(rows.into_iter().map(|(k, v)| {
-                let danger = it.destructive.as_deref() == Some(v.as_str());
+                let danger = destructive.as_deref() == Some(v.as_str());
                 div()
                     .flex()
                     .gap(px(12.))
@@ -947,49 +983,69 @@ impl Kuvert {
             }))
     }
 
-    fn src_cell(&self, s: SourceId) -> AnyElement {
+    fn src_cell(&self, s: Source) -> AnyElement {
         let p = self.pal();
+        let text = source_text(s);
         div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(icon(s.spec().icon, 16., p.muted))
-            .child(s.spec().name)
+            .child(icon(text.icon, 16., p.muted))
+            .child(text.name)
             .into_any_element()
     }
 
-    fn log_page(&self, s: &State) -> Div {
+    fn log_page(&self, s: &Session) -> Div {
         let p = self.pal();
-        let now = s.sample_now();
-        let rows = s
-            .log()
-            .iter()
-            .map(|e| {
-                let (ic, label) = match e.state {
-                    LogState::Pending => ("clock", "猶予中"),
-                    LogState::Done => ("check", "確定"),
-                    LogState::Undone => ("undo", "取り消し"),
-                };
-                let state = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(e.state == LogState::Pending, |d| {
-                        d.font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(e.state == LogState::Undone, |d| d.text_color(p.muted))
-                    .child(icon(ic, 16., p.muted))
-                    .child(label);
-                vec![
-                    fmt_long(e.at, now).into_any_element(),
-                    e.verb.clone().into_any_element(),
-                    div().truncate().child(e.target.clone()).into_any_element(),
-                    self.src_cell(e.source),
-                    state.into_any_element(),
-                    "なし".into_any_element(),
-                ]
-            })
-            .collect();
+        let now = ms(s.sample_now());
+        let state_cell = |state: EntryState| {
+            let (ic, label) = match state {
+                EntryState::Pending => ("clock", "猶予中"),
+                EntryState::Finalized => ("check", "確定"),
+                EntryState::Undone => ("undo", "取り消し"),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when(state == EntryState::Pending, |d| {
+                    d.font_weight(FontWeight::MEDIUM)
+                })
+                .when(state == EntryState::Undone, |d| d.text_color(p.muted))
+                .child(icon(ic, 16., p.muted))
+                .child(label)
+                .into_any_element()
+        };
+        // This run's entries, newest first, then the sample's earlier history.
+        let live = s.db().log().iter().rev().map(|e| {
+            let target = s
+                .db()
+                .find_anywhere(e.item_id())
+                .map(|it| it.notice().reference.clone())
+                .unwrap_or_default();
+            let reflected = match e.reflection() {
+                Reflection::NotReflected => "なし",
+                Reflection::Reflected => "反映済み",
+            };
+            vec![
+                fmt_long(ms(e.at()), now).into_any_element(),
+                verb(e.operation()).into_any_element(),
+                div().truncate().child(target).into_any_element(),
+                self.src_cell(e.source()),
+                state_cell(e.state()),
+                reflected.into_any_element(),
+            ]
+        });
+        let history = s.history().iter().map(|e| {
+            vec![
+                fmt_long(ms(e.at), now).into_any_element(),
+                e.verb.clone().into_any_element(),
+                div().truncate().child(e.target.clone()).into_any_element(),
+                self.src_cell(e.source),
+                state_cell(e.state),
+                "なし".into_any_element(),
+            ]
+        });
         self.page(
             "監査ログ",
             None,
@@ -1002,34 +1058,42 @@ impl Kuvert {
                     ("状態", 110., false),
                     ("外部への反映", 120., false),
                 ],
-                rows,
+                live.chain(history).collect(),
             ),
         )
     }
 
-    fn metrics_page(&self, s: &State) -> Div {
+    fn metrics_page(&self, s: &Session) -> Div {
+        match s.inflow() {
+            Ok(page) => self.inflow_page(page),
+            // No days or an inconsistent day: nothing to summarize.
+            Err(_) => self.page("流入", None, div()),
+        }
+    }
+
+    fn inflow_page(&self, m: InflowPage) -> Div {
         let p = self.pal();
-        let m = s.metrics();
+        let sum = &m.summary;
         let kpis = [
             (
                 "1 日の流入",
-                format!("{} 件", m.inflow_median),
-                format!("{} 日の中央値", m.days),
+                format!("{} 件", sum.median_total),
+                format!("{} 日の中央値", sum.days),
             ),
             (
                 "要対応の割合",
-                format!("{}%", m.needs_pct),
-                format!("{} 件 / 日", m.needs_median),
+                share_text(sum.needs_share),
+                format!("{} 件 / 日", sum.median_needs),
             ),
             (
                 "対象単位に束ねた件数",
-                format!("{} 件 / 日", m.targets_median),
-                format!("束ねる前 {} 件", m.inflow_median),
+                format!("{} 件 / 日", sum.median_targets),
+                format!("束ねる前 {} 件", sum.median_total),
             ),
             (
                 "受信箱ゼロまで",
                 format!("{} 分", m.baseline_inbox_zero_min),
-                format!("{} 日の中央値", m.days),
+                format!("{} 日の中央値", sum.days),
             ),
         ];
         let swatch = |c: Hsla, label: &'static str| {
@@ -1069,7 +1133,7 @@ impl Kuvert {
                     .pb(px(4.))
                     .border_b_1()
                     .border_color(p.border)
-                    .children(m.bars.iter().map(|(_, _, h, n)| {
+                    .children(m.bars.iter().map(|(h, n)| {
                         div()
                             .flex()
                             .flex_col()
@@ -1098,7 +1162,7 @@ impl Kuvert {
                     self.src_cell(x.source),
                     x.per_day.clone().into_any_element(),
                     x.total.to_string().into_any_element(),
-                    format!("{}%", x.pct).into_any_element(),
+                    share_text(x.share).into_any_element(),
                 ]
             })
             .collect();
@@ -1154,9 +1218,9 @@ impl Kuvert {
         )
     }
 
-    fn settings_page(&self, s: &State, cx: &Context<Self>) -> Div {
+    fn settings_page(&self, s: &Session, cx: &Context<Self>) -> Div {
         let p = self.pal();
-        let set: &Settings = s.settings();
+        let set = s.settings();
         let row = |lead: AnyElement, end: AnyElement| {
             div()
                 .flex()
@@ -1204,13 +1268,12 @@ impl Kuvert {
                         .children(rows),
                 )
         };
-        let conn = s
-            .sources()
+        let conn = Source::ALL
             .iter()
-            .map(|src| {
-                let spec = src.id.spec();
-                let status = match src.state {
-                    SourceState::Ok => div()
+            .map(|&src| {
+                let text = source_text(src);
+                let status = match s.db().sources().get(src) {
+                    Connection::Connected => div()
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -1218,7 +1281,7 @@ impl Kuvert {
                         .text_color(p.ink2)
                         .child(icon("check", 14., p.ink2))
                         .child("接続済み"),
-                    SourceState::Auth { .. } => div()
+                    Connection::NeedsReauth(_) => div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -1234,71 +1297,66 @@ impl Kuvert {
                         )
                         .child(
                             button(
-                                SharedString::from(format!("set-reconnect-{}", spec.icon)),
+                                SharedString::from(format!("set-reconnect-{}", text.icon)),
                                 &p,
                                 Variant::Secondary,
                                 false,
                             )
                             .child("再接続")
-                            .on_click(self.on(Command::Reconnect(src.id), cx)),
+                            .on_click(self.on(Msg::Reconnect(src), cx)),
                         ),
                 };
                 row(
-                    name(spec.name, Some(src.via.clone()), Some(spec.icon)),
+                    name(text.name, Some(s.via(src).to_string()), Some(text.icon)),
                     status.into_any_element(),
                 )
             })
             .collect();
-        let choice = |id: String, opts: Vec<(String, bool, Command)>| {
+        let choice = |id: String, opts: Vec<(String, bool, Msg)>| {
             segmented(&p)
-                .children(opts.into_iter().map(|(label, on, cmd)| {
+                .children(opts.into_iter().map(|(label, on, msg)| {
                     segment(SharedString::from(format!("{id}-{label}")), &p, label, on)
-                        .on_click(self.on(cmd, cx))
+                        .on_click(self.on(msg, cx))
                 }))
                 .into_any_element()
         };
-        let confirm = ConfirmCat::ALL
+        // Replies, reactions, approvals and merges always ask (agreement 1):
+        // only the agent-answer and housekeeping rows remain.
+        let confirm = ConfirmCategory::ALL
             .iter()
             .map(|&cat| {
                 let on = set.confirms(cat);
                 row(
-                    name(cat.label(), None, None),
+                    name(confirm_category_label(cat), None, None),
                     choice(
                         format!("confirm-{cat:?}"),
                         vec![
-                            (
-                                "毎回確認".into(),
-                                on,
-                                Command::SetSetting(Setting::Confirm(cat, true)),
-                            ),
-                            (
-                                "確認しない".into(),
-                                !on,
-                                Command::SetSetting(Setting::Confirm(cat, false)),
-                            ),
+                            ("毎回確認".into(), on, Msg::SetConfirm(cat, true)),
+                            ("確認しない".into(), !on, Msg::SetConfirm(cat, false)),
                         ],
                     ),
                 )
             })
             .collect();
+        let write_back = s.write_back();
         let behaviour = vec![
             row(
                 name("片付けたら元のサービスでも既読にする", None, None),
-                switch("write-back", &p, set.write_back)
-                    .on_click(self.on(Command::SetSetting(Setting::WriteBack(!set.write_back)), cx))
+                switch("write-back", &p, write_back)
+                    .on_click(self.on(Msg::SetWriteBack(!write_back), cx))
                     .into_any_element(),
             ),
             row(
                 name("取り消しの猶予", None, None),
                 choice(
                     "grace".into(),
-                    Settings::GRACE_CHOICES
+                    Grace::ALL
                         .iter()
                         .map(|&g| {
                             (
-                                format!("{g} 秒"),
-                                set.grace_secs == g,
-                                Command::SetSetting(Setting::Grace(g)),
+                                format!("{} 秒", g.seconds()),
+                                set.grace() == g,
+                                Msg::SetGrace(g),
                             )
                         })
                         .collect(),
@@ -1310,13 +1368,7 @@ impl Kuvert {
                     "tone".into(),
                     [Tone::Polite, Tone::Brief]
                         .iter()
-                        .map(|&t| {
-                            (
-                                t.label().to_string(),
-                                set.tone == t,
-                                Command::SetSetting(Setting::Tone(t)),
-                            )
-                        })
+                        .map(|&t| (t.label().to_string(), s.tone() == t, Msg::SetTone(t)))
                         .collect(),
                 ),
             ),

@@ -3,7 +3,7 @@ name = "kuvert-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "kuvert queue state: items, actions, confirm/undo/log rules. No UI."
+description = "kuvert decision queue: domain workflows (docs/workflows), sample boundary, session. No UI."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
