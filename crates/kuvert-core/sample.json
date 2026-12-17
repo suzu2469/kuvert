@@ -301,9 +301,7 @@
         ]
       ],
       "body": "設定画面でメンション通知をオフにして保存しても、開き直すと元に戻る。\niOS と Android の両方で再現する。",
-      "nextStatus": "進行中にする",
       "actions": [
-        "setStatus",
         "done",
         "snooze",
         "open"

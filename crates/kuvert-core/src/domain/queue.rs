@@ -4,10 +4,15 @@
 //! 仕様: docs/workflows/queue.qnt（型と共通の判断。名前と順番はそろえてある）
 //!
 //! 仕様の Item は1つのレコードにまとめてあるが、ここでは種類ごとの本文（ItemBody）にした
-//! （README の「Rust への対応」）。下書きはスレッドとメール、質問はエージェントの質問だけが持つ。
+//! （README の「Rust への対応」）。下書きはスレッド・メール・完了報告・停止、質問はエージェントの質問だけが持つ。
+//! ソースの参照（SourceRef）は、仕様の HermesSession のほかに、返事に要る Hermes の prompt_id・世代・qid と、
+//! Linear の通知 ID・URL を持つ（queue.qnt の注記のとおり infrastructure が使う。判断はセッションだけを見る）。
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::simple_types::{
-    EntryId, Grace, ItemId, Percent, ReplyText, Timestamp, UntrustedText, ValidationError,
+    CorrectionText, EntryId, Grace, InstructionText, ItemId, LinearCursor, ModelId, Percent,
+    ReplyText, Timestamp, UntrustedText, ValidationError,
 };
 
 // =====================================================================
@@ -60,9 +65,12 @@ pub enum ItemKind {
     Ci,
     MergeReady,
     Bundle,
+    TurnEnded,
+    AgentStopped,
 }
 
-/// 操作の種類（ActionKind）。スヌーズは時刻を伴うので別のコマンド、「開く」はドメインの操作ではない
+/// 操作の種類（ActionKind）。スヌーズは時刻を伴うので別のコマンド、「開く」はドメインの操作ではない。
+/// 状態の変更（SetStatus）は、Linear に書かないので外した（A3・合意 B10）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActionKind {
     Approve,
@@ -73,7 +81,7 @@ pub enum ActionKind {
     Deny,
     AllowForSession,
     AnswerAgent,
-    SetStatus,
+    SendInstruction,
     Rerun,
     MarkDone,
     Archive,
@@ -186,7 +194,6 @@ pub enum ItemBody {
     },
     Issue {
         body: UntrustedText,
-        next_status: String,
     },
     Ci {
         checks: Vec<Check>,
@@ -197,6 +204,16 @@ pub enum ItemBody {
     },
     Bundle {
         threads: Vec<BundledThread>,
+    },
+    /// Hermes の完了報告。次の指示の下書きを持つ
+    TurnEnded {
+        report: UntrustedText,
+        draft: UnconfirmedDraft,
+    },
+    /// Hermes の停止・エラー。次の指示の下書きを持つ
+    AgentStopped {
+        error: UntrustedText,
+        draft: UnconfirmedDraft,
     },
 }
 
@@ -239,6 +256,46 @@ impl DestructiveChange {
     }
 }
 
+/// Hermes の待ちの、返事に要る参照（どの答え方をするか）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HermesWaitRef {
+    /// approval.respond
+    Approval { prompt_id: String, generation: i64 },
+    /// clarify.lock（質問ごとの qid）
+    ClarifyBatch {
+        request_id: String,
+        qids: Vec<String>,
+    },
+    /// clarify.respond（質問1つ）
+    Clarify { prompt_id: String, generation: i64 },
+    /// 完了報告・停止（返事は prompt.submit の次の指示）
+    Turn { turn_id: String },
+}
+
+/// ソースの参照（SourceRef）= Hermes のセッションと待ち OR Linear の通知 OR それ以外
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceRef {
+    Hermes {
+        session_id: String,
+        wait: HermesWaitRef,
+    },
+    Linear {
+        notification_id: String,
+        url: Option<String>,
+    },
+    Other,
+}
+
+impl SourceRef {
+    /// Hermes のセッション（仕様の HermesSession。判断が見るのはこれだけ）
+    pub fn hermes_session(&self) -> Option<&str> {
+        match self {
+            SourceRef::Hermes { session_id, .. } => Some(session_id),
+            SourceRef::Linear { .. } | SourceRef::Other => None,
+        }
+    }
+}
+
 /// 判断待ちの項目（Item）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -248,6 +305,8 @@ pub struct Item {
     notice: Notice,
     destructive: Option<DestructiveChange>,
     body: ItemBody,
+    source_ref: SourceRef,
+    skipped: bool,
 }
 
 impl Item {
@@ -258,6 +317,7 @@ impl Item {
         notice: Notice,
         destructive: Option<DestructiveChange>,
         body: ItemBody,
+        source_ref: SourceRef,
     ) -> Item {
         Item {
             id,
@@ -266,6 +326,24 @@ impl Item {
             notice,
             destructive,
             body,
+            source_ref,
+            skipped: false,
+        }
+    }
+
+    pub fn source_ref(&self) -> &SourceRef {
+        &self.source_ref
+    }
+
+    /// 後回しにしたか（表示の並び順で、後回しにしていない項目の後ろに並ぶ）
+    pub fn skipped(&self) -> bool {
+        self.skipped
+    }
+
+    pub(crate) fn into_skipped(self) -> Item {
+        Item {
+            skipped: true,
+            ..self
         }
     }
 
@@ -304,12 +382,17 @@ impl Item {
             ItemBody::Ci { .. } => ItemKind::Ci,
             ItemBody::MergeReady { .. } => ItemKind::MergeReady,
             ItemBody::Bundle { .. } => ItemKind::Bundle,
+            ItemBody::TurnEnded { .. } => ItemKind::TurnEnded,
+            ItemBody::AgentStopped { .. } => ItemKind::AgentStopped,
         }
     }
 
     pub fn draft(&self) -> Option<&UnconfirmedDraft> {
         match &self.body {
-            ItemBody::Thread { draft, .. } | ItemBody::Mail { draft, .. } => Some(draft),
+            ItemBody::Thread { draft, .. }
+            | ItemBody::Mail { draft, .. }
+            | ItemBody::TurnEnded { draft, .. }
+            | ItemBody::AgentStopped { draft, .. } => Some(draft),
             ItemBody::Permission { .. }
             | ItemBody::Review { .. }
             | ItemBody::Clarify { .. }
@@ -330,7 +413,9 @@ impl Item {
             | ItemBody::Issue { .. }
             | ItemBody::Ci { .. }
             | ItemBody::MergeReady { .. }
-            | ItemBody::Bundle { .. } => &[],
+            | ItemBody::Bundle { .. }
+            | ItemBody::TurnEnded { .. }
+            | ItemBody::AgentStopped { .. } => &[],
         }
     }
 
@@ -343,6 +428,14 @@ impl Item {
             },
             ItemBody::Mail { messages, draft } => ItemBody::Mail {
                 messages,
+                draft: draft.edited(text),
+            },
+            ItemBody::TurnEnded { report, draft } => ItemBody::TurnEnded {
+                report,
+                draft: draft.edited(text),
+            },
+            ItemBody::AgentStopped { error, draft } => ItemBody::AgentStopped {
+                error,
                 draft: draft.edited(text),
             },
             other @ (ItemBody::Permission { .. }
@@ -379,7 +472,9 @@ impl Item {
             | ItemBody::Issue { .. }
             | ItemBody::Ci { .. }
             | ItemBody::MergeReady { .. }
-            | ItemBody::Bundle { .. }) => other,
+            | ItemBody::Bundle { .. }
+            | ItemBody::TurnEnded { .. }
+            | ItemBody::AgentStopped { .. }) => other,
         };
         Item { body, ..self }
     }
@@ -430,17 +525,30 @@ impl AgentAnswers {
         )
     }
 
+    pub(crate) fn from_pairs(pairs: Vec<(usize, String)>) -> AgentAnswers {
+        AgentAnswers(pairs)
+    }
+
     pub fn answers(&self) -> &[(usize, String)] {
         &self.0
     }
+
+    /// 質問の番号の答え
+    pub fn get(&self, index: usize) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, a)| a.as_str())
+    }
 }
 
-/// 操作の中身（Content）= なし OR 返信の本文 OR エージェントへの回答
+/// 操作の中身（Content）= なし OR 返信の本文 OR エージェントへの回答 OR エージェントへの次の指示
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     NoContent,
     ReplyBody(ReplyText),
     AgentAnswers(AgentAnswers),
+    Instruction(InstructionText),
 }
 
 /// スヌーズの選択肢（SnoozeOption）
@@ -474,6 +582,108 @@ pub enum Operation {
     },
 }
 
+/// 直しの文章（Correction）= なし（最初の提案）OR 直しの文章（空・空白だけは不可）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Correction {
+    NoCorrection,
+    CorrectionText(CorrectionText),
+}
+
+/// Linear でやること（LinearTodo）= なし OR コメントの下書きと状態の案（合意 B6）。写して Linear で開くだけで、
+/// kuvert は Linear に書かない（A3）。どちらかが空でもよい
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinearTodo {
+    NoLinearTodo,
+    LinearSteps {
+        comment: UntrustedText,
+        state: UntrustedText,
+    },
+}
+
+/// 提案の説明（ProposalNote）。AI の理由と Linear でやること。どちらも AI の出力で、表示するだけの信頼できない文。
+/// どの判断の関数も読まない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalNote {
+    pub rationale: UntrustedText,
+    pub linear_todo: LinearTodo,
+}
+
+/// AI の提案（Proposal）。型付きの操作と中身、どのモデルで作ったか、何回目の作り直しか、どの直しで作ったか、
+/// 画面に出す説明。作れるのは「型付きの提案にする」（propose_action::parse_proposal）だけ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    kind: ActionKind,
+    content: Content,
+    model: ModelId,
+    revision: u32,
+    correction: Correction,
+    note: ProposalNote,
+}
+
+impl Proposal {
+    pub(crate) fn new(
+        kind: ActionKind,
+        content: Content,
+        model: ModelId,
+        revision: u32,
+        correction: Correction,
+        note: ProposalNote,
+    ) -> Proposal {
+        Proposal {
+            kind,
+            content,
+            model,
+            revision,
+            correction,
+            note,
+        }
+    }
+
+    pub fn kind(&self) -> ActionKind {
+        self.kind
+    }
+    pub fn content(&self) -> &Content {
+        &self.content
+    }
+    pub fn model(&self) -> &ModelId {
+        &self.model
+    }
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+    pub fn correction(&self) -> &Correction {
+        &self.correction
+    }
+    pub fn note(&self) -> &ProposalNote {
+        &self.note
+    }
+}
+
+/// 提案を作れなかった理由（ProposalFailure）= 呼び出しに失敗した OR 応答の形が崩れていた OR 表にない操作だった
+///   OR 中身が操作に合わない
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalFailure {
+    CallFailed,
+    MalformedAnswer,
+    ActionNotInTable,
+    ContentInvalid,
+}
+
+/// 項目の提案の状態（ProposalState）= まだない OR 提案がある OR 作れなかった（手で処理する）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProposalState {
+    NoProposal,
+    Proposed(Box<Proposal>),
+    ProposalFailed(ProposalFailure),
+}
+
+/// 操作の出どころ（Basis）= 手で選んだ OR AI の提案をそのまま承認した（その提案つき）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Basis {
+    ByHand,
+    ByProposal(Box<Proposal>),
+}
+
 /// 設定で確認を外せる区分（ConfirmCategory）= エージェントへの回答 OR 片付け
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmCategory {
@@ -492,28 +702,38 @@ pub enum ConfirmPolicy {
     BySetting(ConfirmCategory),
 }
 
-/// 設定（Settings）。送る前の確認（区分ごと）と取り消しの猶予
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 設定（Settings）。送る前の確認（区分ごと）、取り消しの猶予、提案を作るモデル
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     confirm_agent: bool,
     confirm_housekeeping: bool,
     grace: Grace,
+    model: ModelId,
 }
 
 impl Default for Settings {
-    /// モックの初期設定: エージェントへの回答・片付けは確認しない、猶予は 10 秒
+    /// モックの初期設定: エージェントへの回答・片付けは確認しない、猶予は 10 秒、モデルは既定
     fn default() -> Settings {
         Settings::new(false, false, Grace::TenSeconds)
     }
 }
 
 impl Settings {
-    pub const fn new(confirm_agent: bool, confirm_housekeeping: bool, grace: Grace) -> Settings {
+    pub fn new(confirm_agent: bool, confirm_housekeeping: bool, grace: Grace) -> Settings {
         Settings {
             confirm_agent,
             confirm_housekeeping,
             grace,
+            model: ModelId::default(),
         }
+    }
+
+    pub fn model(&self) -> &ModelId {
+        &self.model
+    }
+
+    pub fn with_model(self, model: ModelId) -> Settings {
+        Settings { model, ..self }
     }
 
     pub const fn confirms(&self, category: ConfirmCategory) -> bool {
@@ -527,7 +747,7 @@ impl Settings {
         self.grace
     }
 
-    pub const fn with_confirm(self, category: ConfirmCategory, on: bool) -> Settings {
+    pub fn with_confirm(self, category: ConfirmCategory, on: bool) -> Settings {
         match category {
             ConfirmCategory::Agent => Settings {
                 confirm_agent: on,
@@ -540,27 +760,33 @@ impl Settings {
         }
     }
 
-    pub const fn with_grace(self, grace: Grace) -> Settings {
+    pub fn with_grace(self, grace: Grace) -> Settings {
         Settings { grace, ..self }
     }
 }
 
 /// プレビュー（Preview）。確認ダイアログで見せるもの。見せた中身がそのまま確定する。
-/// 作れるのは「操作を選ぶ」の「確認が要るかを決める」だけ
+/// 作れるのは「操作を選ぶ」の「確認が要るかを決める」だけ（提案を承認する、も同じ判断を通る）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     item: Item,
     kind: ActionKind,
     content: Content,
+    basis: Basis,
 }
 
 impl Preview {
-    pub(crate) fn new(item: Item, kind: ActionKind, content: Content) -> Preview {
+    pub(crate) fn new(item: Item, kind: ActionKind, content: Content, basis: Basis) -> Preview {
         Preview {
             item,
             kind,
             content,
+            basis,
         }
+    }
+
+    pub fn basis(&self) -> &Basis {
+        &self.basis
     }
 
     pub fn item(&self) -> &Item {
@@ -573,12 +799,13 @@ impl Preview {
         &self.content
     }
 
-    /// 確認する（Preview → ConfirmedAction）。見せた中身のまま。項目はキューにある今の項目
+    /// 確認する（Preview → ConfirmedAction）。見せた中身のまま、出どころもプレビューのまま。項目はキューにある今の項目
     pub(crate) fn confirm(self, current: Item) -> ConfirmedAction {
         ConfirmedAction {
             item: current,
             kind: self.kind,
             content: self.content,
+            basis: self.basis,
         }
     }
 }
@@ -589,11 +816,12 @@ pub struct ConfirmedAction {
     item: Item,
     kind: ActionKind,
     content: Content,
+    basis: Basis,
 }
 
 impl ConfirmedAction {
-    /// 猶予を始めるための、項目・操作・確認を通ったこと（見せた中身つき）
-    pub(crate) fn into_grace(self) -> (Item, Operation, Confirmation) {
+    /// 猶予を始めるための、項目・操作・確認を通ったこと（見せた中身つき）・出どころ
+    pub(crate) fn into_grace(self) -> (Item, Operation, Confirmation, Basis) {
         let confirmation = Confirmation::ConfirmedInDialog(self.content.clone());
         (
             self.item,
@@ -602,6 +830,7 @@ impl ConfirmedAction {
                 content: self.content,
             },
             confirmation,
+            self.basis,
         )
     }
 }
@@ -738,11 +967,15 @@ pub enum Confirmation {
     NoDialogNeeded,
 }
 
-/// 外部への反映 = まだ OR 反映した。このコンテキストは「反映した」を書かない
+/// 外部への反映（Reflection）= まだ（反映しない操作もこのまま）OR 届いた OR 送れなかった（再送できる）
+///   OR 答えられなかった（Hermes 側で解消済み）。「届いた」は、各サービスに反映する（apply_to_source）が、
+///   送信が受け付けられた後にだけ書く
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reflection {
     NotReflected,
     Reflected,
+    SendFailed,
+    NotAnswerable,
 }
 
 /// 監査ログの記録（AuditEntry）
@@ -751,9 +984,11 @@ pub struct AuditEntry {
     id: EntryId,
     item_id: ItemId,
     source: Source,
+    source_ref: SourceRef,
     operation: Operation,
     state: EntryState,
     confirmation: Confirmation,
+    basis: Basis,
     reflection: Reflection,
     at: Timestamp,
     ends_at: Timestamp,
@@ -780,6 +1015,12 @@ impl AuditEntry {
     }
     pub fn reflection(&self) -> Reflection {
         self.reflection
+    }
+    pub fn source_ref(&self) -> &SourceRef {
+        &self.source_ref
+    }
+    pub fn basis(&self) -> &Basis {
+        &self.basis
     }
     /// 猶予を始めた時刻
     pub fn at(&self) -> Timestamp {
@@ -873,15 +1114,17 @@ impl Sources {
 /// 他のワークフローに知らせるイベント
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueEvent {
-    /// 操作が確定した → 各サービスに反映する（apply-to-source.md。仕様は未決）
+    /// 操作が確定した → 各サービスに反映する（apply_to_source。今回は Hermes への返事だけ）
     ActionFinalized {
         entry_id: EntryId,
         item_id: ItemId,
         source: Source,
         operation: Operation,
     },
-    /// ソースに再接続した → 取り込み（このコンテキストの外）
+    /// ソースに再接続した → 取り込み（Linear なら、すぐに読みに行く）
     SourceReconnected(Source),
+    /// 項目を取り込んだ → 提案を作る
+    ItemIngested(ItemId),
 }
 
 /// 保存される状態（Db）。1つのトランザクションで、まとめて書き込む
@@ -892,13 +1135,21 @@ pub struct DecisionQueue {
     pending: PendingSlot,
     finalized: Vec<FinalizedAction>,
     snoozed: Vec<SnoozedItem>,
+    /// 解消済み: Hermes 側で解消された待ちで、キュー・スヌーズ中から外した項目
+    dismissed: Vec<ItemId>,
+    /// Hermes 側で解消された待ち（この項目には返事を送らない）
+    resolved_waits: BTreeSet<ItemId>,
+    /// 項目ごとの AI の提案（ないキーは「まだない」）
+    proposals: BTreeMap<ItemId, ProposalState>,
+    /// Linear の読み取りのカーソル（なし = まだ読んでいない）
+    linear_cursor: Option<LinearCursor>,
     log: Vec<AuditEntry>,
     sources: Sources,
     settings: Settings,
 }
 
 impl DecisionQueue {
-    /// 取り込みが集めた項目から始める（確認待ち・猶予中・記録はなし）
+    /// 取り込みが集めた項目から始める（確認待ち・猶予中・記録・提案はなし）
     pub fn new(queue: Vec<Item>, sources: Sources, settings: Settings) -> DecisionQueue {
         DecisionQueue {
             queue,
@@ -906,6 +1157,10 @@ impl DecisionQueue {
             pending: PendingSlot::NothingPending,
             finalized: Vec::new(),
             snoozed: Vec::new(),
+            dismissed: Vec::new(),
+            resolved_waits: BTreeSet::new(),
+            proposals: BTreeMap::new(),
+            linear_cursor: None,
             log: Vec::new(),
             sources,
             settings,
@@ -927,6 +1182,18 @@ impl DecisionQueue {
     pub fn snoozed(&self) -> &[SnoozedItem] {
         &self.snoozed
     }
+    pub fn dismissed(&self) -> &[ItemId] {
+        &self.dismissed
+    }
+    pub fn resolved_waits(&self) -> &BTreeSet<ItemId> {
+        &self.resolved_waits
+    }
+    pub fn proposals(&self) -> &BTreeMap<ItemId, ProposalState> {
+        &self.proposals
+    }
+    pub fn linear_cursor(&self) -> Option<LinearCursor> {
+        self.linear_cursor
+    }
     pub fn log(&self) -> &[AuditEntry] {
         &self.log
     }
@@ -941,7 +1208,7 @@ impl DecisionQueue {
         self.queue.iter().find(|item| item.id() == id)
     }
 
-    /// 項目がどこにあっても見つける（キュー・猶予中・確定済み・スヌーズ中のどれか1か所にある）
+    /// 項目がどこにあっても見つける（キュー・猶予中・確定済み・スヌーズ中。解消済みは ID だけを持つ）
     pub fn find_anywhere(&self, id: &ItemId) -> Option<&Item> {
         let pending = match &self.pending {
             PendingSlot::NothingPending => None,
@@ -959,6 +1226,11 @@ impl DecisionQueue {
                 .iter()
                 .map(SnoozedItem::item)
                 .find(|item| item.id() == id))
+    }
+
+    /// 監査ログの記録
+    pub fn entry(&self, id: EntryId) -> Option<&AuditEntry> {
+        self.log.iter().find(|entry| entry.id == id)
     }
 
     // ---------------------------------------------------------------------
@@ -980,7 +1252,7 @@ impl DecisionQueue {
         self.update_queued(id, |item| item.with_answer(index, answer))
     }
 
-    /// 利用者が設定を変える
+    /// 利用者が設定を変える（モデルを変えても、作ってある提案は作り直さない）
     pub fn change_settings(self, settings: Settings) -> DecisionQueue {
         DecisionQueue { settings, ..self }
     }
@@ -1006,10 +1278,99 @@ impl DecisionQueue {
         DecisionQueue { sources, ..self }
     }
 
+    pub(crate) fn with_queue(self, queue: Vec<Item>) -> DecisionQueue {
+        DecisionQueue { queue, ..self }
+    }
+
+    pub(crate) fn with_proposal(self, id: ItemId, state: ProposalState) -> DecisionQueue {
+        let mut proposals = self.proposals;
+        proposals.insert(id, state);
+        DecisionQueue { proposals, ..self }
+    }
+
+    pub(crate) fn with_linear_cursor(self, cursor: Option<LinearCursor>) -> DecisionQueue {
+        DecisionQueue {
+            linear_cursor: cursor,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_reflection(self, id: EntryId, reflection: Reflection) -> DecisionQueue {
+        let log = self
+            .log
+            .into_iter()
+            .map(|entry| {
+                if entry.id == id {
+                    AuditEntry {
+                        reflection,
+                        ..entry
+                    }
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        DecisionQueue { log, ..self }
+    }
+
+    /// 「解消された待ち」に入れる（この項目には返事を送らない）
+    pub(crate) fn with_resolved_wait(self, id: ItemId) -> DecisionQueue {
+        let mut resolved_waits = self.resolved_waits;
+        resolved_waits.insert(id);
+        DecisionQueue {
+            resolved_waits,
+            ..self
+        }
+    }
+
+    /// 待ちを解消にする（ResolveWait）。キューかスヌーズ中にあれば外して解消済みに置き、その項目の確認ダイアログは閉じる。
+    /// 猶予中・確定済みなら場所は変えない。どこにあっても「解消された待ち」に入れる（ingest-hermes.qnt の resolveWait）
+    pub(crate) fn resolve_wait(self, id: &ItemId) -> DecisionQueue {
+        let leaves =
+            index_of(&self.queue, id).is_some() || self.snoozed.iter().any(|s| s.item.id() == id);
+        let awaiting = match self.awaiting {
+            Awaiting::Showing(preview) if preview.item.id() == id => Awaiting::NoDialog,
+            other @ (Awaiting::Showing(_) | Awaiting::NoDialog) => other,
+        };
+        let mut dismissed = self.dismissed;
+        if leaves && !dismissed.contains(id) {
+            dismissed.push(id.clone());
+        }
+        DecisionQueue {
+            queue: self
+                .queue
+                .into_iter()
+                .filter(|item| item.id() != id)
+                .collect(),
+            snoozed: self
+                .snoozed
+                .into_iter()
+                .filter(|s| s.item.id() != id)
+                .collect(),
+            awaiting,
+            dismissed,
+            ..self
+        }
+        .with_resolved_wait(id.clone())
+    }
+
+    /// 取り消す（UndoneAction）。項目は元の位置に戻る。猶予の間に Hermes 側で解消された待ちなら、解消済みへ
     pub(crate) fn into_undone(self, undone: UndoneAction) -> DecisionQueue {
         let entry_id = undone.entry_id;
+        let resolved = self.resolved_waits.contains(undone.item.id());
+        let (queue, dismissed) = if resolved {
+            let mut dismissed = self.dismissed;
+            dismissed.push(undone.item.id().clone());
+            (self.queue, dismissed)
+        } else {
+            (
+                insert_at(self.queue, undone.index, undone.item),
+                self.dismissed,
+            )
+        };
         DecisionQueue {
-            queue: insert_at(self.queue, undone.index, undone.item),
+            queue,
+            dismissed,
             pending: PendingSlot::NothingPending,
             log: set_entry_state(self.log, entry_id, EntryState::Undone),
             ..self
@@ -1059,7 +1420,7 @@ impl Saved {
 // 共通の判断（どのワークフローからも使う純粋関数）。queue.qnt と同じ名前・同じ順番
 // =====================================================================
 
-/// 項目の種類で選べる操作（各ソースの取り込みが決める表。本文の中身では増えない）。主な操作が先頭
+/// 項目の種類で選べる操作（各ソースの取り込みが決める表。本文の中身でも AI の提案でも増えない）。主な操作が先頭
 pub fn actions_for(kind: ItemKind) -> &'static [ActionKind] {
     match kind {
         ItemKind::Permission => &[
@@ -1075,10 +1436,13 @@ pub fn actions_for(kind: ItemKind) -> &'static [ActionKind] {
         ],
         ItemKind::Clarify => &[ActionKind::AnswerAgent],
         ItemKind::Mail => &[ActionKind::SendReply, ActionKind::Archive],
-        ItemKind::Issue => &[ActionKind::SetStatus, ActionKind::MarkDone],
+        ItemKind::Issue => &[ActionKind::MarkDone],
         ItemKind::Ci => &[ActionKind::Rerun, ActionKind::MarkDone],
         ItemKind::MergeReady => &[ActionKind::Merge, ActionKind::MarkDone],
         ItemKind::Bundle => &[ActionKind::ArchiveAll],
+        ItemKind::TurnEnded | ItemKind::AgentStopped => {
+            &[ActionKind::SendInstruction, ActionKind::MarkDone]
+        }
     }
 }
 
@@ -1092,7 +1456,9 @@ pub fn is_snoozable(kind: ItemKind) -> bool {
         | ItemKind::Mail
         | ItemKind::Issue
         | ItemKind::Ci
-        | ItemKind::MergeReady => true,
+        | ItemKind::MergeReady
+        | ItemKind::TurnEnded
+        | ItemKind::AgentStopped => true,
         ItemKind::Bundle => false,
     }
 }
@@ -1106,17 +1472,15 @@ pub fn confirm_policy(target: &Item, kind: ActionKind) -> ConfirmPolicy {
     };
     match kind {
         ActionKind::Allow | ActionKind::AllowForSession => destructive_or_agent,
-        ActionKind::Deny | ActionKind::AnswerAgent => {
+        ActionKind::Deny | ActionKind::AnswerAgent | ActionKind::SendInstruction => {
             ConfirmPolicy::BySetting(ConfirmCategory::Agent)
         }
         ActionKind::SendReply | ActionKind::React | ActionKind::Approve | ActionKind::Merge => {
             ConfirmPolicy::AlwaysConfirm
         }
-        ActionKind::SetStatus
-        | ActionKind::Rerun
-        | ActionKind::MarkDone
-        | ActionKind::Archive
-        | ActionKind::ArchiveAll => ConfirmPolicy::BySetting(ConfirmCategory::Housekeeping),
+        ActionKind::Rerun | ActionKind::MarkDone | ActionKind::Archive | ActionKind::ArchiveAll => {
+            ConfirmPolicy::BySetting(ConfirmCategory::Housekeeping)
+        }
     }
 }
 
@@ -1138,6 +1502,71 @@ pub fn unanswered_count(target: &Item) -> usize {
             Question::Free { .. } => false,
         })
         .count()
+}
+
+/// AI が出した、まだ型付きでない中身（SuggestedContent）。腐敗防止層が Claude の構造化出力から作る
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SuggestedContent {
+    NoContent,
+    Reply(String),
+    Instruction(String),
+    /// 質問の番号 → 回答
+    Answers(Vec<(usize, String)>),
+}
+
+/// 操作の中身が、操作の種類に合っているか（ContentFits）。合えば型付きの中身にする。送信と次の指示は空でない文、
+/// 回答は選択肢の質問すべての答え（質問の番号の範囲の中だけ）、それ以外は中身なし。AI の提案を型付きにするときに使う
+pub fn content_fits(
+    target: &Item,
+    kind: ActionKind,
+    content: &SuggestedContent,
+) -> Option<Content> {
+    match kind {
+        ActionKind::SendReply => match content {
+            SuggestedContent::Reply(text) => ReplyText::parse(text).ok().map(Content::ReplyBody),
+            SuggestedContent::NoContent
+            | SuggestedContent::Instruction(_)
+            | SuggestedContent::Answers(_) => None,
+        },
+        ActionKind::SendInstruction => match content {
+            SuggestedContent::Instruction(text) => {
+                InstructionText::parse(text).ok().map(Content::Instruction)
+            }
+            SuggestedContent::NoContent
+            | SuggestedContent::Reply(_)
+            | SuggestedContent::Answers(_) => None,
+        },
+        ActionKind::AnswerAgent => match content {
+            SuggestedContent::Answers(answers) => {
+                let questions = target.questions();
+                let in_range = answers.iter().all(|(i, _)| *i < questions.len());
+                let every_choice = questions.iter().enumerate().all(|(i, q)| match q {
+                    Question::Choice { .. } => answers.iter().any(|(j, _)| *j == i),
+                    Question::Free { .. } => true,
+                });
+                (in_range && every_choice)
+                    .then(|| Content::AgentAnswers(AgentAnswers::from_pairs(answers.clone())))
+            }
+            SuggestedContent::NoContent
+            | SuggestedContent::Reply(_)
+            | SuggestedContent::Instruction(_) => None,
+        },
+        ActionKind::Approve
+        | ActionKind::Merge
+        | ActionKind::React
+        | ActionKind::Allow
+        | ActionKind::Deny
+        | ActionKind::AllowForSession
+        | ActionKind::Rerun
+        | ActionKind::MarkDone
+        | ActionKind::Archive
+        | ActionKind::ArchiveAll => match content {
+            SuggestedContent::NoContent => Some(Content::NoContent),
+            SuggestedContent::Reply(_)
+            | SuggestedContent::Instruction(_)
+            | SuggestedContent::Answers(_) => None,
+        },
+    }
 }
 
 /// キューでの位置
@@ -1170,33 +1599,56 @@ fn set_entry_state(log: Vec<AuditEntry>, id: EntryId, state: EntryState) -> Vec<
         .collect()
 }
 
-/// 猶予中の操作を確定する（FinalizePending）。項目は確定済み（スヌーズならスヌーズ中）へ移り、
-/// 「操作が確定した」を出す。猶予中の操作がなければ何もしない
+/// 項目の提案の状態（ないキーは「まだない」）
+pub fn proposal_of<'a>(db: &'a DecisionQueue, id: &ItemId) -> &'a ProposalState {
+    const NONE: &ProposalState = &ProposalState::NoProposal;
+    db.proposals.get(id).unwrap_or(NONE)
+}
+
+/// 項目がいくつの場所にあるか（キュー・猶予中・確定済み・スヌーズ中・解消済み）
+pub fn places_of(db: &DecisionQueue, id: &ItemId) -> usize {
+    let in_queue = db.queue.iter().filter(|item| item.id() == id).count();
+    let in_pending = match &db.pending {
+        PendingSlot::NothingPending => 0,
+        PendingSlot::GraceRunning(p) => usize::from(p.item.id() == id),
+    };
+    let in_finalized = db.finalized.iter().filter(|f| f.item.id() == id).count();
+    let in_snoozed = db.snoozed.iter().filter(|s| s.item.id() == id).count();
+    let in_dismissed = db.dismissed.iter().filter(|d| *d == id).count();
+    in_queue + in_pending + in_finalized + in_snoozed + in_dismissed
+}
+
+/// 項目を知っているか（IsKnown）: キュー・猶予中・確定済み・スヌーズ中・解消済みのどこかにある（合意 7）
+pub fn is_known(db: &DecisionQueue, id: &ItemId) -> bool {
+    places_of(db, id) > 0
+}
+
+/// 項目を足す（AddIfNew。取り込みの共通）。知っている項目は足さない。足したら「項目を取り込んだ」を出す
+pub fn add_if_new(saved: Saved, new_item: Item) -> Saved {
+    if is_known(&saved.db, new_item.id()) {
+        saved
+    } else {
+        let (db, mut events) = saved.into_parts();
+        events.push(QueueEvent::ItemIngested(new_item.id().clone()));
+        let mut queue = db.queue;
+        queue.push(new_item);
+        Saved::new(DecisionQueue { queue, ..db }, events)
+    }
+}
+
+/// 猶予中の操作を確定する（FinalizePending）。項目は確定済み（スヌーズならスヌーズ中。ただし猶予の間に Hermes 側で
+/// 解消された待ちは解消済み）へ移り、「操作が確定した」を出す。猶予中の操作がなければ何もしない
 pub fn finalize_current(db: DecisionQueue) -> Saved {
     let DecisionQueue {
-        queue,
-        awaiting,
         pending,
         mut finalized,
         mut snoozed,
+        mut dismissed,
         log,
-        sources,
-        settings,
-    } = db;
+        ..
+    } = db.clone();
     match pending {
-        PendingSlot::NothingPending => Saved::new(
-            DecisionQueue {
-                queue,
-                awaiting,
-                pending: PendingSlot::NothingPending,
-                finalized,
-                snoozed,
-                log,
-                sources,
-                settings,
-            },
-            Vec::new(),
-        ),
+        PendingSlot::NothingPending => Saved::new(db, Vec::new()),
         PendingSlot::GraceRunning(p) => {
             let done = (*p).finalize();
             let event = QueueEvent::ActionFinalized {
@@ -1207,22 +1659,26 @@ pub fn finalize_current(db: DecisionQueue) -> Saved {
             };
             let entry_id = done.entry_id;
             match done.operation {
-                Operation::SnoozeUntil { until, .. } => snoozed.push(SnoozedItem {
-                    item: done.item,
-                    until,
-                }),
+                Operation::SnoozeUntil { until, .. } => {
+                    if db.resolved_waits.contains(done.item.id()) {
+                        dismissed.push(done.item.id().clone());
+                    } else {
+                        snoozed.push(SnoozedItem {
+                            item: done.item,
+                            until,
+                        });
+                    }
+                }
                 Operation::Act { .. } => finalized.push(done),
             }
             Saved::new(
                 DecisionQueue {
-                    queue,
-                    awaiting,
                     pending: PendingSlot::NothingPending,
                     finalized,
                     snoozed,
+                    dismissed,
                     log: set_entry_state(log, entry_id, EntryState::Finalized),
-                    sources,
-                    settings,
+                    ..db
                 },
                 vec![event],
             )
@@ -1231,12 +1687,13 @@ pub fn finalize_current(db: DecisionQueue) -> Saved {
 }
 
 /// 猶予を始める（StartGrace）。先に、前の猶予中の操作を確定する（猶予中の操作は高々1つ）。
-/// 項目をキューから外し、猶予中の操作と監査ログの記録（猶予中）を作る。確認待ちは閉じる
+/// 項目をキューから外し、猶予中の操作と監査ログの記録（猶予中、出どころつき）を作る。確認待ちは閉じる
 pub(crate) fn start_grace(
     db: DecisionQueue,
     target: Item,
     operation: Operation,
     confirmation: Confirmation,
+    basis: Basis,
     now: Timestamp,
 ) -> Saved {
     let (base, events) = finalize_current(db).into_parts();
@@ -1247,9 +1704,11 @@ pub(crate) fn start_grace(
         id: entry_id,
         item_id: target.id().clone(),
         source: target.source(),
+        source_ref: target.source_ref().clone(),
         operation: operation.clone(),
         state: EntryState::Pending,
         confirmation,
+        basis,
         reflection: Reflection::NotReflected,
         at: now,
         ends_at,

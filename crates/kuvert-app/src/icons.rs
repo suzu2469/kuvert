@@ -167,7 +167,7 @@ mod tests {
             ActionKind::Deny,
             ActionKind::AllowForSession,
             ActionKind::AnswerAgent,
-            ActionKind::SetStatus,
+            ActionKind::SendInstruction,
             ActionKind::Rerun,
             ActionKind::MarkDone,
             ActionKind::Archive,

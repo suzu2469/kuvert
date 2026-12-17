@@ -13,10 +13,15 @@ use kuvert_core::domain::answer_confirmation::ConfirmationAnswer;
 use kuvert_core::domain::queue::{
     Awaiting, ConfirmCategory, ItemBody, Question, QuestionAnswer, SnoozeOption, Source,
 };
+use kuvert_core::domain::reconnect_source::ReauthResult;
 use kuvert_core::domain::simple_types::{Grace, ItemId, Timestamp};
 use kuvert_core::domain::visible_items::Sort;
+use kuvert_core::engine::MemoryEngine;
 use kuvert_core::sample::SampleData;
-use kuvert_core::session::{Menu, Mode, SampleReauth, Session, View};
+use kuvert_core::session::{Menu, Mode, Session, View};
+
+/// The screen state over the store the app runs on.
+pub(crate) type Core = Session<MemoryEngine>;
 
 use crate::theme::{self, Pal};
 
@@ -50,7 +55,7 @@ pub(crate) enum Msg {
 }
 
 pub struct Kuvert {
-    pub(crate) core: Entity<Session>,
+    pub(crate) core: Entity<Core>,
     started: Instant,
     pub(crate) focus: FocusHandle,
     pub(crate) search: Entity<InputState>,
@@ -72,7 +77,7 @@ impl Kuvert {
         );
         theme::apply(dark, cx);
         let sample = SampleData::bundled().expect("bundled sample.json parses");
-        let core = cx.new(|_| Session::new(sample));
+        let core = cx.new(|_| Session::sample(sample));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("絞り込む"));
         let mut subs = vec![cx.subscribe_in(
             &search,
@@ -118,10 +123,11 @@ impl Kuvert {
 
     /// The sample clock: the sample's "now" plus time since launch.
     pub(crate) fn now(&self, cx: &App) -> Timestamp {
-        self.core
-            .read(cx)
-            .sample_now()
-            .plus_millis(self.started.elapsed().as_millis() as u64)
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        match self.core.read(cx).sample_now() {
+            Some(base) => base.plus_millis(elapsed),
+            None => system_now(),
+        }
     }
 
     pub(crate) fn pal(&self) -> Pal {
@@ -172,7 +178,7 @@ impl Kuvert {
                     let _ = s.undo(&now);
                 }
                 Msg::Reconnect(source) => {
-                    let _ = s.reconnect(source, &SampleReauth);
+                    let _ = s.reconnect(source, ReauthResult::ReauthSucceeded, &now);
                 }
                 Msg::SetConfirm(cat, on) => s.set_confirm(cat, on),
                 Msg::SetGrace(g) => s.set_grace(g),
@@ -574,4 +580,13 @@ impl Render for Kuvert {
             .children(self.toast(cx))
             .children(self.overlay(cx))
     }
+}
+
+/// The OS clock as a domain time.
+pub(crate) fn system_now() -> Timestamp {
+    Timestamp::from_millis(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+    )
 }

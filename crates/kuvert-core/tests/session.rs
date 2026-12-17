@@ -1,6 +1,7 @@
 //! 表示のクエリ（絞り込み・検索・並び順）、サンプルの読み込み、画面の状態とワークフローのつなぎ、表示の言葉。
 //! design/test/flow.mjs のうち、ワークフローの仕様の外にあるものをここに残す。
 
+use kuvert_core::command::WorkflowError;
 use kuvert_core::display::{
     self, Button, button_for_key, button_label, buttons, confirm_category_label, confirm_view,
     edit_count, is_ready, key_for, share_text, snooze_label, snooze_when, verb,
@@ -11,19 +12,23 @@ use kuvert_core::domain::queue::{
     ActionKind, Awaiting, ConfirmCategory, EntryState, ItemBody, Question, QuestionAnswer,
     SnoozeOption, Source,
 };
+use kuvert_core::domain::reconnect_source::ReauthResult;
 use kuvert_core::domain::simple_types::{Grace, ItemId, Timestamp};
 use kuvert_core::domain::summarize_inflow::Share;
 use kuvert_core::domain::visible_items::Sort;
+use kuvert_core::engine::MemoryEngine;
 use kuvert_core::sample::SampleData;
-use kuvert_core::session::{Menu, Mode, SampleReauth, Session, View};
+use kuvert_core::session::{Menu, Mode, View};
+
+type Session = kuvert_core::session::Session<MemoryEngine>;
 use kuvert_core::time;
 
 fn session() -> Session {
-    Session::new(SampleData::bundled().unwrap())
+    Session::sample(SampleData::bundled().unwrap())
 }
 
 fn t0(s: &Session) -> Timestamp {
-    s.sample_now()
+    s.sample_now().unwrap()
 }
 
 fn id(s: &str) -> ItemId {
@@ -87,6 +92,8 @@ fn sample_parses_every_kind_into_its_body() {
         ItemBody::Ci { .. } => "ci",
         ItemBody::MergeReady { .. } => "merge",
         ItemBody::Bundle { .. } => "bundle",
+        ItemBody::TurnEnded { .. } => "turn",
+        ItemBody::AgentStopped { .. } => "stopped",
     };
     for (i, k) in [
         ("cc-migrate", "permission"),
@@ -336,7 +343,7 @@ fn send_needs_a_draft_and_the_dialog_shows_the_edited_text() {
     ));
     assert_eq!(
         s.choose_action(ActionKind::SendReply, &now),
-        Err(ChooseActionError::BlankReply)
+        Err(WorkflowError::ChooseAction(ChooseActionError::BlankReply))
     );
     let original = draft(&s).original().to_string();
     s.edit_draft(format!("{original}\n追伸です"));
@@ -365,7 +372,9 @@ fn answer_waits_for_every_choice() {
     open(&mut s, "hm-db");
     assert_eq!(
         s.choose_action(ActionKind::AnswerAgent, &now),
-        Err(ChooseActionError::UnansweredQuestions)
+        Err(WorkflowError::ChooseAction(
+            ChooseActionError::UnansweredQuestions
+        ))
     );
     s.answer_question(0, QuestionAnswer::Pick(1));
     s.answer_question(1, QuestionAnswer::Pick(0));
@@ -447,10 +456,14 @@ fn clearing_everything_reaches_inbox_zero() {
 fn reconnect_clears_the_broken_source() {
     let mut s = session();
     assert_eq!(s.broken_sources(), [Source::Linear]);
-    s.reconnect(Source::Linear, &SampleReauth).unwrap();
+    s.reconnect(Source::Linear, ReauthResult::ReauthSucceeded, &t0(&s))
+        .unwrap();
     assert!(s.banners().is_empty());
     assert!(s.broken_sources().is_empty());
-    assert!(s.reconnect(Source::Linear, &SampleReauth).is_err());
+    assert!(
+        s.reconnect(Source::Linear, ReauthResult::ReauthSucceeded, &t0(&s))
+            .is_err()
+    );
 }
 
 #[test]
@@ -487,8 +500,12 @@ fn item_keys_and_labels() {
     );
     assert_eq!(button_for_key(review, 's'), Some(Button::Snooze));
     assert_eq!(
-        button_label(item("ln-214"), Button::Act(ActionKind::SetStatus)),
-        "進行中にする"
+        buttons(item("ln-214")),
+        [
+            Button::Act(ActionKind::MarkDone),
+            Button::Snooze,
+            Button::Open
+        ]
     );
     assert_eq!(
         button_for_key(item("cc-migrate"), 'd'),
@@ -497,7 +514,10 @@ fn item_keys_and_labels() {
     assert!(!buttons(item("sl-release")).contains(&Button::Open));
     assert!(!buttons(item("gm-billing")).contains(&Button::Snooze));
     assert_eq!(
-        time::wait_text(review.received_at().millis(), s.sample_now().millis()),
+        time::wait_text(
+            review.received_at().millis(),
+            s.sample_now().unwrap().millis()
+        ),
         "35 分待ち"
     );
 }

@@ -3,10 +3,7 @@
 //! 文書: docs/workflows/finalize-pending-action.md
 //! 仕様: docs/workflows/finalize-pending-action.qnt（ステップ）、docs/workflows/decision-queue.qnt（状態の遷移・守る性質・シナリオ）
 
-use super::dependencies::{Clock, QueueStore};
-use super::queue::{
-    DecisionQueue, PendingAction, PendingSlot, QueueEvent, Saved, finalize_current,
-};
+use super::queue::{DecisionQueue, PendingAction, PendingSlot, Saved, finalize_current};
 use super::simple_types::Timestamp;
 
 /// 失敗（FinalizeError）。どちらも「まだ確定するものがない」で、何も保存しない
@@ -41,15 +38,4 @@ pub fn finalize_pending_action(db: &DecisionQueue, now: Timestamp) -> Result<Sav
     let p = find_pending(db)?;
     ensure_grace_over(p, now)?;
     Ok(finalize_current(db.clone()))
-}
-
-/// ワークフロー: 読み込み → 判断（finalize_pending_action）→ 保存。失敗したら何も保存しない
-pub fn run(
-    store: &mut impl QueueStore,
-    clock: &impl Clock,
-) -> Result<Vec<QueueEvent>, FinalizeError> {
-    let saved = finalize_pending_action(&store.load(), clock.now())?;
-    let events = saved.events().to_vec();
-    store.save(saved);
-    Ok(events)
 }

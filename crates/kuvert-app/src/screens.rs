@@ -6,15 +6,22 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kuvert_core::display::{
     Button, InflowPage, Tone, button_label, button_text, buttons, confirm_category_label,
-    edit_count, is_ready, key_for, share_text, source_text, verb,
+    edit_count, is_ready, key_for, reflection_text, share_text, source_text, verb,
 };
 use kuvert_core::domain::queue::{
-    ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer, Reflection,
-    Source, unanswered_count,
+    ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer, Source,
+    UnconfirmedDraft, unanswered_count,
 };
 use kuvert_core::domain::simple_types::{Grace, Timestamp};
 use kuvert_core::domain::visible_items::Sort;
-use kuvert_core::session::{Mode, Session, View};
+use kuvert_core::session::{Mode, View};
+
+use crate::app::{Core, system_now};
+
+/// The "now" relative times are written against: the sample's fixed now, or the clock.
+fn shown_now(s: &Core) -> Timestamp {
+    s.sample_now().unwrap_or_else(system_now)
+}
 use kuvert_core::time::{fmt_long, fmt_short, hm, wait_text};
 
 use crate::app::{Kuvert, Msg};
@@ -238,7 +245,7 @@ impl Kuvert {
 
     // ---------- queue: list ----------
 
-    fn list(&self, s: &Session, cx: &Context<Self>) -> Div {
+    fn list(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let xs = s.visible();
         let sel = s.selected().cloned();
@@ -249,7 +256,7 @@ impl Kuvert {
             (Sort::Oldest, "古い順"),
             (Sort::BySource, "ソース別"),
         ];
-        let now = ms(s.sample_now());
+        let now = ms(shown_now(s));
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last = None;
         for it in &xs {
@@ -452,12 +459,12 @@ impl Kuvert {
 
     // ---------- queue: one item ----------
 
-    fn detail(&self, s: &Session, cx: &Context<Self>) -> Div {
+    fn detail(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let Some(it) = s.current() else {
             return div();
         };
-        let now = ms(s.sample_now());
+        let now = ms(shown_now(s));
         let (i, n) = s.position().unwrap_or((1, 1));
         let src = source_text(it.source());
         let mut crumbs = vec![src.name.to_string()];
@@ -617,6 +624,35 @@ impl Kuvert {
             .when(!tail.is_empty(), |d| d.child(div().flex_1()).children(tail))
     }
 
+    /// The draft block under a thread, a mail, a turn report or a stop: title, badge, edit count, field.
+    fn draft_block(&self, it: &Item, draft: &UnconfirmedDraft, title: &'static str) -> AnyElement {
+        let p = self.pal();
+        let edits = edit_count(draft);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(block_title(&p, title))
+                    .child(badge(&p, "下書き"))
+                    .child(div().flex_1())
+                    .child(meta(
+                        &p,
+                        if edits > 0 {
+                            format!("編集 {edits} 文字")
+                        } else {
+                            "未編集".to_string()
+                        },
+                    )),
+            )
+            .children(self.drafts.get(it.id()).map(Textarea::new))
+            .into_any_element()
+    }
+
     fn body(&self, it: &Item, now: u64, cx: &Context<Self>) -> Vec<AnyElement> {
         let p = self.pal();
         let block = |title: &'static str, content: AnyElement| {
@@ -773,32 +809,19 @@ impl Kuvert {
                         }))
                         .into_any_element(),
                 ));
-                let edits = edit_count(draft);
-                out.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(block_title(&p, "返信"))
-                                .child(badge(&p, "下書き"))
-                                .child(div().flex_1())
-                                .child(meta(
-                                    &p,
-                                    if edits > 0 {
-                                        format!("編集 {edits} 文字")
-                                    } else {
-                                        "未編集".to_string()
-                                    },
-                                )),
-                        )
-                        .children(self.drafts.get(it.id()).map(Textarea::new))
-                        .into_any_element(),
-                );
+                out.push(self.draft_block(it, draft, "返信"));
+            }
+            ItemBody::TurnEnded {
+                report: text,
+                draft,
+            }
+            | ItemBody::AgentStopped { error: text, draft } => {
+                let title = match it.body() {
+                    ItemBody::AgentStopped { .. } => "エラー",
+                    _ => "報告",
+                };
+                out.push(block(title, quote(text.for_display())));
+                out.push(self.draft_block(it, draft, "次の指示"));
             }
             ItemBody::Clarify { questions } => {
                 for (q, question) in questions.iter().enumerate() {
@@ -995,9 +1018,9 @@ impl Kuvert {
             .into_any_element()
     }
 
-    fn log_page(&self, s: &Session) -> Div {
+    fn log_page(&self, s: &Core) -> Div {
         let p = self.pal();
-        let now = ms(s.sample_now());
+        let now = ms(shown_now(s));
         let state_cell = |state: EntryState| {
             let (ic, label) = match state {
                 EntryState::Pending => ("clock", "猶予中"),
@@ -1023,10 +1046,7 @@ impl Kuvert {
                 .find_anywhere(e.item_id())
                 .map(|it| it.notice().reference.clone())
                 .unwrap_or_default();
-            let reflected = match e.reflection() {
-                Reflection::NotReflected => "なし",
-                Reflection::Reflected => "反映済み",
-            };
+            let reflected = reflection_text(e);
             vec![
                 fmt_long(ms(e.at()), now).into_any_element(),
                 verb(e.operation()).into_any_element(),
@@ -1063,7 +1083,7 @@ impl Kuvert {
         )
     }
 
-    fn metrics_page(&self, s: &Session) -> Div {
+    fn metrics_page(&self, s: &Core) -> Div {
         match s.inflow() {
             Ok(page) => self.inflow_page(page),
             // No days or an inconsistent day: nothing to summarize.
@@ -1218,7 +1238,7 @@ impl Kuvert {
         )
     }
 
-    fn settings_page(&self, s: &Session, cx: &Context<Self>) -> Div {
+    fn settings_page(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let set = s.settings();
         let row = |lead: AnyElement, end: AnyElement| {
