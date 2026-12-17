@@ -1,0 +1,22 @@
+{
+  "sent": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "approval.respond",
+    "params": {
+      "choice": "once",
+      "execution_generation": 1,
+      "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+      "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be"
+    }
+  },
+  "received": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "result": {
+      "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+      "status": "resolved"
+    }
+  },
+  "source": "003-a-approve.jsonl"
+}

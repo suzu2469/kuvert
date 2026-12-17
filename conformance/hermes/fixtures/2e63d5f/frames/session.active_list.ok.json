@@ -1,0 +1,30 @@
+{
+  "sent": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "session.active_list",
+    "params": {}
+  },
+  "received": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "sessions": [
+        {
+          "current": false,
+          "id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+          "last_active": 1797267957.928894,
+          "message_count": 2,
+          "model": "kuvert-scripted",
+          "preview": "",
+          "session_key": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+          "source": "cli",
+          "started_at": 1797267957.928894,
+          "status": "waiting",
+          "title": ""
+        }
+      ]
+    }
+  },
+  "source": "002-a-reconcile.jsonl"
+}

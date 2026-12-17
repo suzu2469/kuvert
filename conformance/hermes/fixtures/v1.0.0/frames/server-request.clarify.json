@@ -1,0 +1,22 @@
+{
+  "received": {
+    "id": "srq-1b66d0b56e6a",
+    "jsonrpc": "2.0",
+    "method": "clarify",
+    "params": {
+      "questions": [
+        {
+          "choices": [
+            "staging (Recommended)",
+            "production"
+          ],
+          "multi_select": false,
+          "qid": "q0",
+          "question": "Which deploy target should I use?"
+        }
+      ],
+      "session_id": "local-a44f60d6f42062f5f146db74c41dec7412d7115bc86a1a753a986dc47c6ccd14"
+    }
+  },
+  "source": "021-i-hold.jsonl"
+}

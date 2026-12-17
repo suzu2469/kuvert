@@ -1,0 +1,25 @@
+{
+  "sent": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "approval.respond",
+    "params": {
+      "choice": "once",
+      "execution_generation": 2,
+      "prompt_id": "d3b369c5bb5a4ce6b3873b4763bed9e1",
+      "session_id": "local-defe31bf1ccba79d6754aa6ba9d59c450e9ad773aab10f37d67ddd1856675b18"
+    }
+  },
+  "received": {
+    "error": {
+      "code": 4001,
+      "data": {
+        "reason": "stale_generation"
+      },
+      "message": "stale_generation"
+    },
+    "id": 2,
+    "jsonrpc": "2.0"
+  },
+  "source": "005-b-stale-generation.jsonl"
+}

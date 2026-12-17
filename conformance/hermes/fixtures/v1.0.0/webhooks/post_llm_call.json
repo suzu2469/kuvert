@@ -1,0 +1,100 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "5eb9c5193a4a4530ba78b9303cceb12e",
+    "extra": {
+      "assistant_response": "KUVERT_DONE {\"output\": \"\", \"exit_code\": 0, \"error\": null, \"approval\": \"Command required approval (delete in root path) and was approved by the user.\"}",
+      "conversation_history": [
+        {
+          "_db_persisted": true,
+          "_db_row_snapshot": "e0faebd95ebb6768e30053c6a773d0f8",
+          "_row_id": 1,
+          "content": "KUVERT_APPROVE:<run>/targets/a",
+          "display_metadata": {
+            "gateway_input_owner": "34dda73f-f4d4-508c-9c37-11c3a1dc6ceb",
+            "submission_id": "43a140db17fc46e599d7254034a2e2ef"
+          },
+          "message_uid": "1339535b8f024ca1af31363275379bec",
+          "platform_message_id": "61d34e4083564c81982e0c865afec777",
+          "role": "user",
+          "timestamp": 1797268372.20394
+        },
+        {
+          "_db_persisted": true,
+          "_db_row_snapshot": "2e34809e62f4cf6af3fff09cbb1c8279",
+          "_row_id": 2,
+          "_tool_call_uids": {
+            "call-terminal-1797268373877": "9885ff9799dc4a53b7d2aa9bc2da7636"
+          },
+          "content": "",
+          "finish_reason": "tool_calls",
+          "message_uid": "b887549e6e0e40a4bc8a15d34b9288f3",
+          "reasoning": null,
+          "role": "assistant",
+          "timestamp": 1797268373.894724,
+          "tool_calls": [
+            {
+              "call_id": "call-terminal-1797268373877",
+              "function": {
+                "arguments": "{\"command\": \"rm -r -- <run>/targets/a\"}",
+                "name": "terminal"
+              },
+              "id": "call-terminal-1797268373877",
+              "response_item_id": "fc_call-terminal-1797268373877",
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "_db_persisted": true,
+          "_db_row_snapshot": "bc4ae506fe57fa24850c63bea99d1a69",
+          "_row_id": 3,
+          "_tool_call_uid": "9885ff9799dc4a53b7d2aa9bc2da7636",
+          "content": "{\"output\": \"\", \"exit_code\": 0, \"error\": null, \"approval\": \"Command required approval (delete in root path) and was approved by the user.\"}",
+          "message_uid": "5cd9daf9bf084d349319f914cdf2778a",
+          "name": "terminal",
+          "role": "tool",
+          "timestamp": 1797268376.384187,
+          "tool_call_id": "call-terminal-1797268373877",
+          "tool_name": "terminal"
+        },
+        {
+          "_db_persisted": true,
+          "_db_row_snapshot": "07ec790d4d9ef0625d486828750c97b3",
+          "_row_id": 4,
+          "content": "KUVERT_DONE {\"output\": \"\", \"exit_code\": 0, \"error\": null, \"approval\": \"Command required approval (delete in root path) and was approved by the user.\"}",
+          "finish_reason": "stop",
+          "message_uid": "c3225fbe779e4ae1b61f102deedf8f28",
+          "reasoning": null,
+          "role": "assistant",
+          "timestamp": 1797268376.408103
+        }
+      ],
+      "kanban_task_id": "",
+      "model": "kuvert-scripted",
+      "platform": "cli",
+      "review_signals": {
+        "background_review_enabled": true,
+        "memory_nudge_interval": 10,
+        "memory_review_due": false,
+        "skill_nudge_interval": 10,
+        "skill_review_due": false,
+        "tool_iterations_since_skill_review": 2,
+        "user_turns_since_memory_review": 1
+      },
+      "side_question_token": null,
+      "task_id": "local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab",
+      "telemetry_schema_version": "hermes.observer.v1",
+      "turn_id": "local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab:local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab:69ff901c",
+      "user_message": "KUVERT_APPROVE:<run>/targets/a"
+    },
+    "hook_event_name": "post_llm_call",
+    "profile": "default",
+    "session_id": "local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab",
+    "timestamp": "2026-12-14T17:12:56.416161Z"
+  },
+  "kuvert_signal": {
+    "event": "post_llm_call",
+    "signal": "ignored"
+  }
+}

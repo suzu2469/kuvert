@@ -1,0 +1,20 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "a31c0c92779c47cf90e7c9b67699f6a8",
+    "extra": {
+      "kanban_task_id": "",
+      "model": "kuvert-scripted",
+      "platform": "cli",
+      "telemetry_schema_version": "hermes.observer.v1"
+    },
+    "hook_event_name": "on_session_start",
+    "profile": "default",
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "timestamp": "2026-12-14T17:06:01.552948Z"
+  },
+  "kuvert_signal": {
+    "event": "on_session_start",
+    "signal": "ignored"
+  }
+}

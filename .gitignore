@@ -6,3 +6,8 @@ research/
 target/
 dist/
 out/
+
+# Hermes conformance runs (conformance/hermes/run.py)
+/conformance/hermes/runs/
+__pycache__/
+outbox.jsonl

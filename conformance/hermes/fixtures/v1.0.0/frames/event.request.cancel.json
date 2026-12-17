@@ -1,0 +1,21 @@
+{
+  "received": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "admission_id": "f7601903bf8441f496f548322f2f5f3d",
+      "authority_epoch": 1,
+      "execution_generation": 2,
+      "payload": {
+        "id": "srq-3c6dd3858890",
+        "method": "clarify",
+        "reason": "resolved"
+      },
+      "replay_epoch": "ef1f22c6660647cb8baa9f97a06d5efc",
+      "seq": 22,
+      "session_id": "local-4a5db69b20f04f47c288a42a24b7502bad281a203a8d7fe041bcd2c4374d19ca",
+      "type": "request.cancel"
+    }
+  },
+  "source": "025-k-hold.jsonl"
+}

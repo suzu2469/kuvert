@@ -1,0 +1,67 @@
+██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗
+██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
+███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║
+██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║
+██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║
+╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝
+
+╭─────────────────────────────────────────────────────────────────── Hermes Agent v1.0.0 (2026.9.24) · stable · local 2e0157dd9307 ────────────────────────────────────────────────────────────────────╮
+│                                                             Available Tools                                                                                                                          │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             browser-use: browser_exec                                                                                                                │
+│  ⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀                             clarify: clarify                                                                                                                         │
+│  ⠀⢀⣠⣴⣶⠿⠋⣩⡿⣿⡿⠻⣿⡇⢠⡄⢸⣿⠟⢿⣿⢿⣍⠙⠿⣶⣦⣄⡀⠀                             code_execution: execute_code                                                                                                             │
+│  ⠀⠀⠉⠉⠁⠶⠟⠋⠀⠉⠀⢀⣈⣁⡈⢁⣈⣁⡀⠀⠉⠀⠙⠻⠶⠈⠉⠉⠀⠀                             computer_use: computer_use                                                                                                               │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⡿⠛⢁⡈⠛⢿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             delegation: delegate_task                                                                                                                │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⣿⣦⣤⣈⠁⢠⣴⣿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             file: patch, read_file, search_files, write_file                                                                                         │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠻⢿⣿⣦⡉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             image_gen: image_generate                                                                                                                │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣦⣈⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             memory: memory                                                                                                                           │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣴⠦⠈⠙⠿⣦⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             (and 5 more toolsets...)                                                                                                                 │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣤⡈⠁⢤⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                                                                                                                                                                      │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠷⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             Available Skills                                                                                                                         │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠑⢶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             autonomous-ai-agents: claude-code, codex, computer-use, hermes-agent                                                                     │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             creative: architecture-diagram, ascii-video, baoyu-infographic, claude-design, humanizer, manim-video, +3 more                           │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             devops: sdlc-review                                                                                                                      │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                             email: email-inbox-triage, himalaya                                                                                                      │
+│                                                             media: youtube-content                                                                                                                   │
+│  kuvert-scripted · Nous Research                            note-taking: obsidian                                                                                                                    │
+│  <run>/caller  productivity: document-to-action-items, google-workspace, maps, meeting-action-items, +5 more                                            │
+│  Session: 229c4375                                          research: arxiv, competitor-news-monitor, grounded-citations                                                                             │
+│                                                             social-media: xurl                                                                                                                       │
+│                                                             software-development: codebase-inspection, dogfood, github, requesting-code-review, simplify-code, +3 more                               │
+│                                                             web: blocked-page-recovery                                                                                                               │
+│                                                                                                                                                                                                      │
+│                                                             19 tools · 40 skills · /help for commands                                                                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+Welcome to Hermes Agent! Type your message or /help for commands.
+✦ Tip: /restart gracefully restarts the gateway after draining active runs, then pings the requester when back up.
+
+
+
+────────────────────────────────────────
+❯ hello g
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+KUVERT_ACK hello g
+────────────────────────────────────────
+
+
+────────────────────────────────────────
+❯ KUVERT_ERROR
+────────────────────────────────────────
+⚠️   Attempt 1/3, not retryable failed: HTTP 400: kuvert scripted provider failure
+❌ custom rejected the request and retrying won't help: HTTP 400: kuvert scripted provider failure
+   💡 Fix: pick another model (/model), or check `<run>/hermes-home/logs/agent.log`.
+
+────────────────────────────────────────
+☤ Hermes
+custom rejected this request as malformed, so the model didn't answer. Start a clean session with /new or switch models with /model; if it keeps happening, run hermes doctor.
+
+Provider said: HTTP 400: kuvert scripted provider failure
+────────────────────────────────────────
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Set a reminder or schedule a recurring task
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ kuvert-scripted · 0/256K · [░░░░░░░░░░] 0% · 4s · ⏲ 0s · ✓ 0s · <run>/caller                                             / commands · @ files · ! shell

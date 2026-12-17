@@ -1,0 +1,22 @@
+{
+  "sent": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "approval.respond",
+    "params": {
+      "choice": "once",
+      "execution_generation": 1,
+      "prompt_id": "kuvert-no-such-prompt",
+      "session_id": "local-aad075d08d8442ee9ba80e3691083851e2665cac4a504284512ad99a3e91c51c"
+    }
+  },
+  "received": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "result": {
+      "prompt_id": "kuvert-no-such-prompt",
+      "status": "already_resolved"
+    }
+  },
+  "source": "007-b-unknown-prompt.jsonl"
+}

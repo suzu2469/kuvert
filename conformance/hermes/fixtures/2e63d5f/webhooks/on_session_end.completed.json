@@ -1,0 +1,28 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "3730cea71017406fa208c9b9da493f43",
+    "extra": {
+      "completed": true,
+      "failed": false,
+      "interrupted": false,
+      "kanban_task_id": "",
+      "model": "kuvert-scripted",
+      "platform": "cli",
+      "task_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+      "telemetry_schema_version": "hermes.observer.v1",
+      "turn_exit_reason": "text_response(finish_reason=stop)",
+      "turn_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be:local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be:cd8e7445"
+    },
+    "hook_event_name": "on_session_end",
+    "profile": "default",
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "timestamp": "2026-12-14T17:06:04.676080Z"
+  },
+  "kuvert_signal": {
+    "exit_reason": "text_response(finish_reason=stop)",
+    "outcome": "completed",
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "signal": "turn_ended"
+  }
+}

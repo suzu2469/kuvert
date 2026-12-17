@@ -1,0 +1,29 @@
+{
+  "sent": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "prompt.submit",
+    "params": {
+      "input_id": "kuvert-87356b043e8e",
+      "session_id": "local-d8af027aef5a72d841109f04354bca1a9a0e4e31eebf0eb7cd5e8656c4a702f7",
+      "text": "KUVERT_NEXT from kuvert"
+    }
+  },
+  "received": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "result": {
+      "admission_id": "98b7f9530a0f429b89bc3565d7edfc7f",
+      "authority_epoch": 1,
+      "execution_generation": 2,
+      "outcome": "completed",
+      "ref": {
+        "profile_id": "<run>/hermes-home",
+        "session_id": "local-d8af027aef5a72d841109f04354bca1a9a0e4e31eebf0eb7cd5e8656c4a702f7"
+      },
+      "sequence": 6,
+      "status": "terminal"
+    }
+  },
+  "source": "016-e-submit-again.jsonl"
+}

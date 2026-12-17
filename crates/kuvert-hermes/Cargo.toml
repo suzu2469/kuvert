@@ -1,0 +1,31 @@
+[package]
+name = "kuvert-hermes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "kuvert's bridge to Hermes Agent: outbound-webhook receiver and gateway JSON-RPC client"
+
+[features]
+# The conformance driver (conformance/hermes/run.py). Off by default so the
+# app never builds clap and anyhow.
+probe = ["dep:anyhow", "dep:clap"]
+
+[[bin]]
+name = "kuvert-hermes-probe"
+required-features = ["probe"]
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+axum = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"], optional = true }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.27"

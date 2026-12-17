@@ -1,0 +1,50 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "050caa86773044d99fea839f2caa1843",
+    "extra": {
+      "execution_generation": null,
+      "kanban_task_id": "",
+      "kind": "clarify",
+      "params": {
+        "questions": [
+          {
+            "choices": [
+              "staging (Recommended)",
+              "production"
+            ],
+            "multi_select": false,
+            "qid": "q0",
+            "question": "Which deploy target should I use?"
+          }
+        ],
+        "session_id": "local-d8320f6e0e8588b587206a28bf10ca46360583bc38c3ddbfccba9de6c984e108"
+      },
+      "prompt_id": "srq-8362a3176a1b",
+      "telemetry_schema_version": "hermes.observer.v1"
+    },
+    "hook_event_name": "on_session_prompt",
+    "profile": "default",
+    "session_id": "local-d8320f6e0e8588b587206a28bf10ca46360583bc38c3ddbfccba9de6c984e108",
+    "timestamp": "2026-12-14T17:06:34.009582Z"
+  },
+  "kuvert_signal": {
+    "prompt": {
+      "questions": [
+        {
+          "choices": [
+            "staging (Recommended)",
+            "production"
+          ],
+          "multi_select": false,
+          "qid": "q0",
+          "question": "Which deploy target should I use?"
+        }
+      ],
+      "request_id": "srq-8362a3176a1b",
+      "type": "clarify_batch"
+    },
+    "session_id": "local-d8320f6e0e8588b587206a28bf10ca46360583bc38c3ddbfccba9de6c984e108",
+    "signal": "prompt_opened"
+  }
+}

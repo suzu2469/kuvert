@@ -1,0 +1,24 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "9df0a2a155fb4ec88cace27c72458dc5",
+    "extra": {
+      "execution_generation": 1,
+      "kanban_task_id": "",
+      "kind": "approval",
+      "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+      "reason": "settled",
+      "telemetry_schema_version": "hermes.observer.v1"
+    },
+    "hook_event_name": "on_session_prompt_settled",
+    "profile": "default",
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "timestamp": "2026-12-14T17:06:04.589762Z"
+  },
+  "kuvert_signal": {
+    "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+    "reason": "settled",
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "signal": "prompt_settled"
+  }
+}

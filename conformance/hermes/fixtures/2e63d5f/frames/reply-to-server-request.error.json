@@ -1,0 +1,11 @@
+{
+  "sent": {
+    "error": {
+      "code": -32601,
+      "message": "not implemented by kuvert"
+    },
+    "id": "srq-7fc74f2f4267",
+    "jsonrpc": "2.0"
+  },
+  "source": "025-k-hold.jsonl"
+}

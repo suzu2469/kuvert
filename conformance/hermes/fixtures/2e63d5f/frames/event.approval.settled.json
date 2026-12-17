@@ -1,0 +1,20 @@
+{
+  "received": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "admission_id": "6716a329b6814566890e770e98f07566",
+      "authority_epoch": 1,
+      "execution_generation": 1,
+      "payload": {
+        "execution_generation": 1,
+        "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b"
+      },
+      "replay_epoch": "1fa8b32b711e4f41a7df30e4f4c2558a",
+      "seq": 11,
+      "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+      "type": "approval.settled"
+    }
+  },
+  "source": "003-a-approve.jsonl"
+}

@@ -1,0 +1,28 @@
+{
+  "received": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "payload": {
+        "broadcast_id": "a772d179fe814206a78a0424dec57462:20",
+        "changes": [
+          {
+            "full_refresh": false,
+            "profile": "default",
+            "seq": 20,
+            "session_ids": [
+              "local-229c4375b1f7e1fe6fec47cd9907b63ce54c34a6dd02a69c7cb0a2cf794df211"
+            ],
+            "tree_changed": true
+          }
+        ],
+        "profiles": [
+          "default"
+        ]
+      },
+      "session_id": "",
+      "type": "sessions.changed"
+    }
+  },
+  "source": "017-g-hold.jsonl"
+}

@@ -1,0 +1,25 @@
+{
+  "sent": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "approval.respond",
+    "params": {
+      "choice": "kuvert-bogus",
+      "execution_generation": 1,
+      "prompt_id": "620e8461b9b649fd97137a4ca5d00cb9",
+      "session_id": "local-aad075d08d8442ee9ba80e3691083851e2665cac4a504284512ad99a3e91c51c"
+    }
+  },
+  "received": {
+    "error": {
+      "code": 4001,
+      "data": {
+        "reason": "invalid_params"
+      },
+      "message": "invalid_params"
+    },
+    "id": 2,
+    "jsonrpc": "2.0"
+  },
+  "source": "008-b-bogus-choice.jsonl"
+}

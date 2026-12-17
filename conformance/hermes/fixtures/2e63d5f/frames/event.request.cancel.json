@@ -1,0 +1,21 @@
+{
+  "received": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "admission_id": "36bd2ab554ff42919fd41388d44cc64f",
+      "authority_epoch": 1,
+      "execution_generation": 2,
+      "payload": {
+        "id": "srq-b5855154f3e5",
+        "method": "clarify",
+        "reason": "resolved"
+      },
+      "replay_epoch": "9875ee45afd94c75a642b5b8b08e5a2a",
+      "seq": 32,
+      "session_id": "local-e415bdab0a47955a5c4c6d42d18f7db9b0cbf8cce153aaf6a386dce5d532ecc4",
+      "type": "request.cancel"
+    }
+  },
+  "source": "032-m-clarify-lock.jsonl"
+}

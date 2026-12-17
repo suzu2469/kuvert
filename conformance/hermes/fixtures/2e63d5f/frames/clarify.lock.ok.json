@@ -1,0 +1,21 @@
+{
+  "sent": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "method": "clarify.lock",
+    "params": {
+      "answer": "production",
+      "question_id": "q0",
+      "request_id": "srq-8362a3176a1b"
+    }
+  },
+  "received": {
+    "id": 2,
+    "jsonrpc": "2.0",
+    "result": {
+      "remaining": [],
+      "status": "ok"
+    }
+  },
+  "source": "013-d-clarify-lock.jsonl"
+}

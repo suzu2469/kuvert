@@ -1,0 +1,53 @@
+{
+  "sent": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "method": "session.transcript",
+    "params": {
+      "limit": 6,
+      "order": "latest",
+      "session_id": "local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab"
+    }
+  },
+  "received": {
+    "id": 1,
+    "jsonrpc": "2.0",
+    "result": {
+      "next_cursor": null,
+      "reset": true,
+      "rows": [
+        {
+          "display_metadata": {
+            "gateway_input_owner": "34dda73f-f4d4-508c-9c37-11c3a1dc6ceb",
+            "submission_id": "43a140db17fc46e599d7254034a2e2ef"
+          },
+          "role": "user",
+          "row_id": 1,
+          "row_kind": "message",
+          "text": "KUVERT_APPROVE:<run>/targets/a",
+          "timestamp": 1797268372.20394
+        },
+        {
+          "args": {
+            "command": "rm -r -- <run>/targets/a"
+          },
+          "context": "rm -r -- <run>/targets/a",
+          "name": "terminal",
+          "role": "tool",
+          "row_kind": "message",
+          "timestamp": 1797268376.384187,
+          "tool_call_id": "call-terminal-1797268373877"
+        },
+        {
+          "role": "assistant",
+          "row_id": 4,
+          "row_kind": "message",
+          "text": "KUVERT_DONE {\"output\": \"\", \"exit_code\": 0, \"error\": null, \"approval\": \"Command required approval (delete in root path) and was approved by the user.\"}",
+          "timestamp": 1797268376.408103
+        }
+      ],
+      "session_id": "local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab"
+    }
+  },
+  "source": "004-a-transcript.jsonl"
+}

@@ -1,0 +1,21 @@
+{
+  "sent": {
+    "id": 3,
+    "jsonrpc": "2.0",
+    "method": "session.detach",
+    "params": {
+      "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+      "subscription_id": "458913c4804e48989b60ea9f4b033e60"
+    }
+  },
+  "received": {
+    "id": 3,
+    "jsonrpc": "2.0",
+    "result": {
+      "detached": true,
+      "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+      "subscription_id": "458913c4804e48989b60ea9f4b033e60"
+    }
+  },
+  "source": "002-a-reconcile.jsonl"
+}

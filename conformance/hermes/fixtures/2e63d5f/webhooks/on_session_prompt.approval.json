@@ -1,0 +1,48 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "7a4e6a821ac5466e9a31d33fdfa9f73a",
+    "extra": {
+      "execution_generation": 1,
+      "kanban_task_id": "",
+      "kind": "approval",
+      "params": {
+        "choices": [
+          "once",
+          "deny",
+          "session",
+          "always"
+        ],
+        "command": "rm -r -- <run>/targets/a",
+        "description": "delete in root path",
+        "execution_generation": 1,
+        "kind": "approval",
+        "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+        "timeout_s": 600
+      },
+      "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+      "telemetry_schema_version": "hermes.observer.v1"
+    },
+    "hook_event_name": "on_session_prompt",
+    "profile": "default",
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "timestamp": "2026-12-14T17:06:02.087327Z"
+  },
+  "kuvert_signal": {
+    "prompt": {
+      "choices": [
+        "once",
+        "deny",
+        "session",
+        "always"
+      ],
+      "command": "rm -r -- <run>/targets/a",
+      "description": "delete in root path",
+      "execution_generation": 1,
+      "prompt_id": "1b9c371d33954fcaa4d50e2cfd94cb5b",
+      "type": "approval"
+    },
+    "session_id": "local-171e3760ab840d28156cdd8781dfe1603fe1d5b1e2e9094cc33135ea585c23be",
+    "signal": "prompt_opened"
+  }
+}

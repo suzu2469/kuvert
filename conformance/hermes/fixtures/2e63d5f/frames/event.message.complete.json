@@ -1,0 +1,56 @@
+{
+  "received": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "admission_id": "00042ee278a44070bcea132ff09849a5",
+      "authority_epoch": 1,
+      "execution_generation": 2,
+      "payload": {
+        "admission_id": "00042ee278a44070bcea132ff09849a5",
+        "content": "custom rejected this request as malformed, so the model didn't answer. Start a clean session with /new or switch models with /model; if it keeps happening, run `hermes doctor`.\n\nProvider said: HTTP 400: kuvert scripted provider failure\n\nYour request was not processed. Send it again if you still want me to carry it out.",
+        "error_surface": {
+          "code": "format_error",
+          "layer": "provider",
+          "model": "kuvert-scripted",
+          "provider": "custom",
+          "provider_label": "custom",
+          "retryable": false
+        },
+        "failure_reason": "format_error",
+        "outcome": "failed",
+        "persisted_turn": {
+          "complete": false,
+          "row_ids": [
+            25,
+            26
+          ],
+          "submission_id": "cd4bab48f4b741ed842ce1bc64c60eeb",
+          "user_row_id": 25,
+          "user_row_ids": [
+            25
+          ]
+        },
+        "status": "error",
+        "text": "custom rejected this request as malformed, so the model didn't answer. Start a clean session with /new or switch models with /model; if it keeps happening, run `hermes doctor`.\n\nProvider said: HTTP 400: kuvert scripted provider failure\n\nYour request was not processed. Send it again if you still want me to carry it out.",
+        "usage": {
+          "active_subagents": 0,
+          "calls": 1,
+          "completion": 0,
+          "compressions": 0,
+          "input": 0,
+          "model": "kuvert-scripted",
+          "output": 0,
+          "prompt": 0,
+          "reasoning": 0,
+          "total": 0
+        }
+      },
+      "replay_epoch": "937f0a90f3df4daba46954734757b33f",
+      "seq": 25,
+      "session_id": "local-da4c0f39cd6fbee421f4bd1bd1a41965400677b438c37704265c9b671c63b28f",
+      "type": "message.complete"
+    }
+  },
+  "source": "017-g-hold.jsonl"
+}

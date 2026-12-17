@@ -1,0 +1,29 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "8a5bafd911e4445999e78635b1d17784",
+    "extra": {
+      "choice": "deny",
+      "command": "rm -r -- <run>/targets/b",
+      "description": "delete in root path",
+      "kanban_task_id": "",
+      "pattern_key": "delete in root path",
+      "pattern_keys": [
+        "delete in root path"
+      ],
+      "session_key": "agent:main:local:dm:local-aad075d08d8442ee9ba80e3691083851e2665cac4a504284512ad99a3e91c51c",
+      "surface": "cli",
+      "telemetry_schema_version": "hermes.observer.v1",
+      "tool_call_id": "call-terminal-1797268387031",
+      "turn_id": "local-aad075d08d8442ee9ba80e3691083851e2665cac4a504284512ad99a3e91c51c:local-aad075d08d8442ee9ba80e3691083851e2665cac4a504284512ad99a3e91c51c:f5da4459"
+    },
+    "hook_event_name": "post_approval_response",
+    "profile": "default",
+    "session_id": "local-aad075d08d8442ee9ba80e3691083851e2665cac4a504284512ad99a3e91c51c",
+    "timestamp": "2026-12-14T17:13:12.260905Z"
+  },
+  "kuvert_signal": {
+    "event": "post_approval_response",
+    "signal": "ignored"
+  }
+}

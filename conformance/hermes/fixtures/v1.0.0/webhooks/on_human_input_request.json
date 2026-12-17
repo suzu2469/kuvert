@@ -1,0 +1,23 @@
+{
+  "delivery": {
+    "cwd": "<hermes>",
+    "delivery_id": "2cfa5a1ca67c4ab6af521f56ef3fd72f",
+    "extra": {
+      "kanban_task_id": "",
+      "kind": "approval",
+      "platform": "local",
+      "prompt": "rm -r -- <run>/targets/a",
+      "request_id": "aa062558534e4e8f9fa3703e561ce22a",
+      "session_key": "agent:main:local:dm:local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab",
+      "telemetry_schema_version": "hermes.observer.v1"
+    },
+    "hook_event_name": "on_human_input_request",
+    "profile": "default",
+    "session_id": "local-e0fa7c7da106b9fe63da4c961d3abec3c7e919a854500a574476e4fc0c4e25ab",
+    "timestamp": "2026-12-14T17:12:54.037746Z"
+  },
+  "kuvert_signal": {
+    "event": "on_human_input_request",
+    "signal": "ignored"
+  }
+}

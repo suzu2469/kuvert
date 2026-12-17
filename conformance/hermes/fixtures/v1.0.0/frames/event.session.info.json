@@ -1,0 +1,43 @@
+{
+  "received": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "payload": {
+        "authority_epoch": 1,
+        "desktop_protocol": "hermes-gateway-v1",
+        "execution_generation": 1,
+        "pending": [
+          {
+            "admission_id": "98b7f9530a0f429b89bc3565d7edfc7f",
+            "authority_epoch": 1,
+            "automation": false,
+            "client": null,
+            "controls": [],
+            "display_kind": null,
+            "execution_generation": null,
+            "input_id": "kuvert-87356b043e8e",
+            "outcome": null,
+            "ref": {
+              "profile_id": "<run>/hermes-home",
+              "session_id": "local-d8af027aef5a72d841109f04354bca1a9a0e4e31eebf0eb7cd5e8656c4a702f7"
+            },
+            "sequence": 6,
+            "status": "queued",
+            "steering": false,
+            "text": "KUVERT_NEXT from kuvert"
+          }
+        ],
+        "queue_held": false,
+        "revision": 1,
+        "running": false,
+        "stored_session_id": "local-d8af027aef5a72d841109f04354bca1a9a0e4e31eebf0eb7cd5e8656c4a702f7"
+      },
+      "replay_epoch": "d52865165f474d06abdfd0c9611fd2d0",
+      "seq": 13,
+      "session_id": "local-d8af027aef5a72d841109f04354bca1a9a0e4e31eebf0eb7cd5e8656c4a702f7",
+      "type": "session.info"
+    }
+  },
+  "source": "015-e-submit.jsonl"
+}

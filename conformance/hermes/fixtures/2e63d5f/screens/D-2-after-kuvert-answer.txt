@@ -1,0 +1,57 @@
+██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗
+██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
+███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║
+██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║
+██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║
+╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝
+
+╭──────────────────────────────────────────────────────────────── Hermes Agent vgit.2e63d5f (2026.9.24) · stable · local 2e63d5f96372 ─────────────────────────────────────────────────────────────────╮
+│                                                              Available Tools                                                                                                                         │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              browser-use: browser_exec                                                                                                               │
+│  ⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀                              clarify: clarify                                                                                                                        │
+│  ⠀⢀⣠⣴⣶⠿⠋⣩⡿⣿⡿⠻⣿⡇⢠⡄⢸⣿⠟⢿⣿⢿⣍⠙⠿⣶⣦⣄⡀⠀                              code_execution: execute_code                                                                                                            │
+│  ⠀⠀⠉⠉⠁⠶⠟⠋⠀⠉⠀⢀⣈⣁⡈⢁⣈⣁⡀⠀⠉⠀⠙⠻⠶⠈⠉⠉⠀⠀                              computer_use: computer_use                                                                                                              │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⡿⠛⢁⡈⠛⢿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              connections: manage_connections                                                                                                         │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⣿⣦⣤⣈⠁⢠⣴⣿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              delegation: delegate_task                                                                                                               │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠻⢿⣿⣦⡉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              file: patch, read_file, search_files, write_file                                                                                        │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣦⣈⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              image_gen: image_generate                                                                                                               │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣴⠦⠈⠙⠿⣦⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              (and 6 more toolsets...)                                                                                                                │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣤⡈⠁⢤⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                                                                                                                                                                      │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠷⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              Available Skills                                                                                                                        │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠑⢶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              autonomous-ai-agents: claude-code, codex, computer-use, hermes-agent                                                                    │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              creative: architecture-diagram, ascii-video, baoyu-infographic, claude-design, humanizer, manim-video, +3 more                          │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              devops: sdlc-review                                                                                                                     │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                              email: email-inbox-triage, himalaya                                                                                                     │
+│                                                              media: youtube-content                                                                                                                  │
+│  kuvert-scripted · Nous Research                             note-taking: obsidian                                                                                                                   │
+│  <run>/caller  productivity: document-to-action-items, maps, meeting-action-items, microsoft-office, pdf, +3 more                                      │
+│  Session: d8320f6e                                           research: arxiv, competitor-news-monitor, grounded-citations                                                                            │
+│                                                              social-media: xurl                                                                                                                      │
+│                                                              software-development: codebase-inspection, dogfood, github, requesting-code-review, simplify-code, +3 more                              │
+│                                                              web: blocked-page-recovery                                                                                                              │
+│                                                                                                                                                                                                      │
+│                                                              20 tools · 39 skills · /help for commands                                                                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+KUVERT_CLARIFYWelcome to Hermes Agent! Type your message or /help for commands.
+✦ Tip: Context files support 10+ prompt injection patterns — invisible Unicode, 'ignore instructions', exfil attempts.
+
+
+
+────────────────────────────────────────
+❯ KUVERT_CLARIFY
+────────────────────────────────────────
+
+❓ Clarify Which deploy target should I use?  3.0s
+
+────────────────────────────────────────
+☤ Hermes
+KUVERT_DONE {"responses": [{"question": "Which deploy target should I use?", "choices_offered": ["staging", "production"], "status": "answered", "user_response": "production"}], "outcome":
+"submitted"}
+────────────────────────────────────────
+
+─ 4.3s · called 1 tool · 5:06 PM
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ Turn these notes into a to-do list
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ kuvert-scripted · 0/256K · [░░░░░░░░░░] 0% · 6s · ⏲ 3s · ✓ 0s · <run>/caller                                            / commands · @ files · ! shell
