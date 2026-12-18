@@ -17,7 +17,7 @@ use kuvert_core::domain::visible_items::Sort;
 use kuvert_core::session::{Mode, View};
 
 use crate::app::{Core, system_now};
-use crate::live::{recommended, why_line};
+use crate::live::recommended;
 use kuvert_core::domain::queue::Reflection;
 use kuvert_runtime::runtime::HermesState;
 
@@ -30,8 +30,8 @@ use kuvert_core::time::{fmt_long, fmt_short, hm, wait_text};
 use crate::app::{Kuvert, Msg};
 use crate::theme::{MONO, Pal, TEXT_2XL, TEXT_BASE, TEXT_CAPTION, TEXT_LG, TEXT_SM};
 use crate::ui::{
-    Variant, badge, block_title, btn_key, button, icon, icon_button, kbd, section_title, segment,
-    segmented, switch,
+    Variant, badge, block_title, btn_key, button, icon, icon_button, kbd, markdown, section_title,
+    segment, segmented, switch,
 };
 
 const BAR_H: f32 = 52.;
@@ -567,21 +567,7 @@ impl Kuvert {
                                                     .line_height(relative(1.38))
                                                     .child(it.notice().title.clone()),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(8.))
-                                                    .child(icon(src.icon, 16., p.ink))
-                                                    .child(why_line(s, it))
-                                                    .child(div().text_color(p.muted).child(
-                                                        format!(
-                                                            "· {}",
-                                                            wait_text(ms(it.received_at()), now)
-                                                        ),
-                                                    )),
-                                            )
+                                            .child(self.why_now(it, now))
                                             .child(self.actions(s, it, cx)),
                                     )
                                     .children(self.proposal_block(s, it, cx))
@@ -590,6 +576,48 @@ impl Kuvert {
                             .child(self.props(it, now)),
                     ),
             )
+    }
+
+    /// The why-now line under the title: the item's own short reason as data,
+    /// then the wait, wrapping as one line of text.
+    fn why_now(&self, it: &Item, now: u64) -> Div {
+        let p = self.pal();
+        let src = source_text(it.source());
+        // One line of data: a stored multi-line `why` (older Hermes items) folds into it.
+        let why = it
+            .notice()
+            .why
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wait = wait_text(ms(it.received_at()), now);
+        let (line, wait_from) = if why.is_empty() {
+            (wait, 0)
+        } else {
+            (format!("{why} · {wait}"), why.len())
+        };
+        let end = line.len();
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .child(icon(src.icon, 16., p.ink)),
+            )
+            .child(div().flex_1().min_w(px(0.)).line_height(px(24.)).child(
+                StyledText::new(line).with_highlights([(
+                    wait_from..end,
+                    HighlightStyle {
+                        color: Some(p.muted),
+                        ..Default::default()
+                    },
+                )]),
+            ))
     }
 
     fn actions(&self, s: &Core, it: &Item, cx: &Context<Self>) -> Div {
@@ -710,6 +738,24 @@ impl Kuvert {
                 .child(text.to_string())
                 .into_any_element()
         };
+        // Agents' reports and GitHub/Linear bodies arrive as Markdown; mail and chat stay plain.
+        let markdown_source = matches!(
+            it.source(),
+            Source::Hermes | Source::ClaudeCode | Source::GitHub | Source::Linear
+        );
+        let rich = |key: &str, text: &str| {
+            if !markdown_source {
+                return quote(text);
+            }
+            let id = SharedString::from(format!("md-{key}-{}", it.id().as_str()));
+            div()
+                .min_w(px(0.))
+                .p(px(16.))
+                .rounded(px(10.))
+                .bg(p.subtle)
+                .child(markdown(id, text, &p, self.dark))
+                .into_any_element()
+        };
         let list_row = || {
             div()
                 .flex()
@@ -741,7 +787,7 @@ impl Kuvert {
                 ));
             }
             ItemBody::Review { body, files } => {
-                out.push(block("本文", quote(body.for_display())));
+                out.push(block("本文", rich("review", body.for_display())));
                 out.push(block(
                     "変更したファイル",
                     div()
@@ -758,7 +804,7 @@ impl Kuvert {
             }
             ItemBody::Issue { body, .. } | ItemBody::MergeReady { body } => {
                 if !body.for_display().trim().is_empty() {
-                    out.push(block("本文", quote(body.for_display())))
+                    out.push(block("本文", rich("body", body.for_display())))
                 }
             }
             ItemBody::Ci {
@@ -855,11 +901,11 @@ impl Kuvert {
                 draft,
             }
             | ItemBody::AgentStopped { error: text, draft } => {
-                let title = match it.body() {
-                    ItemBody::AgentStopped { .. } => "エラー",
-                    _ => "報告",
+                let (title, content) = match it.body() {
+                    ItemBody::AgentStopped { .. } => ("エラー", quote(text.for_display())),
+                    _ => ("報告", rich("report", text.for_display())),
                 };
-                out.push(block(title, quote(text.for_display())));
+                out.push(block(title, content));
                 out.push(self.draft_block(it, draft, "次の指示"));
             }
             ItemBody::Clarify { questions } => {

@@ -1,11 +1,68 @@
 //! Small Tone-styled building blocks: icons, buttons, keycaps, badges,
-//! segmented controls and the switch.
+//! segmented controls, the switch and Markdown text.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::icons;
-use crate::theme::{Pal, TEXT_CAPTION, TEXT_SM};
+use crate::theme::{MONO, Pal, TEXT_BASE, TEXT_CAPTION, TEXT_LG, TEXT_SM};
+
+/// Untrusted Markdown (an agent's report, an issue or comment body) as rich
+/// text in the Tone look. Images never load, so showing a body never makes
+/// kuvert fetch a URL; a link opens only when it is clicked.
+pub fn markdown(id: impl Into<ElementId>, text: &str, p: &Pal, is_dark: bool) -> TextView {
+    let mut code_block = StyleRefinement::default()
+        .pl(px(12.))
+        // Room for the language label in the top-right corner.
+        .pr(px(44.))
+        .py(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+        .font_family(MONO)
+        .text_size(px(TEXT_SM));
+    code_block.overflow.x = Some(Overflow::Scroll);
+    let mut table = StyleRefinement::default()
+        .rounded(px(8.))
+        .border_color(p.border)
+        .bg(p.surface);
+    table.overflow.x = Some(Overflow::Scroll);
+    let style = TextViewStyle {
+        paragraph_gap: rems(0.75),
+        heading_font_size: Some(Arc::new(|level, _| match level {
+            1 => px(20.),
+            2 => px(TEXT_LG),
+            _ => px(TEXT_BASE),
+        })),
+        highlight_theme: if is_dark {
+            HighlightTheme::default_dark()
+        } else {
+            HighlightTheme::default_light()
+        },
+        code_block,
+        table,
+        table_cell: StyleRefinement::default().px(px(10.)).py(px(6.)),
+        inline_code: HighlightStyle {
+            background_color: Some(p.selected),
+            ..Default::default()
+        },
+        is_dark,
+        ..Default::default()
+    };
+    TextView::markdown(id, text.to_string())
+        .style(style)
+        .selectable(true)
+        .image_source(|_| ImageSource::from(PathBuf::new()))
+        .text_size(px(TEXT_BASE))
+        .line_height(relative(1.65))
+        .text_color(p.ink)
+}
 
 pub fn icon(name: &str, size: f32, color: Hsla) -> Svg {
     svg()

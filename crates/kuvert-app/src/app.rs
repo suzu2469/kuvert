@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kuvert_core::display::{Button, Tone, button_for_key};
@@ -30,6 +32,20 @@ use kuvert_secrets::{Keyring, Secret};
 
 /// The screen state over the runtime (SQLite, or memory for the sample).
 pub(crate) type Core = Session<Runtime>;
+
+/// The settings' model picker.
+pub(crate) type ModelSelect = SelectState<SearchableVec<String>>;
+
+/// The model picker's items: the runtime's list, with the saved model first
+/// when the list lacks it; names that are not model ids are left out.
+fn model_choices(models: &[String], current: &str) -> Vec<String> {
+    let mut choices: Vec<String> = models.to_vec();
+    if !choices.iter().any(|m| m == current) {
+        choices.insert(0, current.to_string());
+    }
+    choices.retain(|m| ModelId::parse(m).is_ok());
+    choices
+}
 
 /// How each live source is reached (the settings' connection rows).
 fn live_catalog() -> Catalog {
@@ -134,6 +150,10 @@ pub struct Kuvert {
     pub(crate) correction: Entity<TextareaState>,
     pub(crate) key_inputs: Vec<(Secret, Entity<InputState>)>,
     pub(crate) hermes_command: Entity<InputState>,
+    /// The model picker in the settings; its items follow `status.models`.
+    pub(crate) model_select: Entity<ModelSelect>,
+    /// The items `model_select` was last filled with.
+    model_choices: Vec<String>,
     started: Instant,
     pub(crate) focus: FocusHandle,
     pub(crate) search: Entity<InputState>,
@@ -169,8 +189,31 @@ impl Kuvert {
             st.set_value(status.hermes_command.clone(), window, cx);
             st
         });
+        let model_choices =
+            model_choices(&status.models, core.read(cx).settings().model().as_str());
+        let model_select = {
+            let current = core.read(cx).settings().model().as_str();
+            let selected = model_choices
+                .iter()
+                .position(|m| m == current)
+                .map(IndexPath::new);
+            let items = SearchableVec::new(model_choices.clone());
+            cx.new(|cx| SelectState::new(items, selected, window, cx))
+        };
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("絞り込む"));
         let mut subs = vec![cx.subscribe_in(
+            &model_select,
+            window,
+            |this: &mut Self, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                let SelectEvent::Confirm(Some(m)) = ev else {
+                    return;
+                };
+                if let Ok(id) = ModelId::parse(m) {
+                    this.send(Msg::SetModel(id), window, cx);
+                }
+            },
+        )];
+        subs.push(cx.subscribe_in(
             &search,
             window,
             |this: &mut Self, state, ev: &InputEvent, window, cx| {
@@ -179,7 +222,7 @@ impl Kuvert {
                     this.send(Msg::SetQuery(q), window, cx);
                 }
             },
-        )];
+        ));
         // 作り直す is enabled once the correction is not blank.
         subs.push(cx.subscribe_in(
             &correction,
@@ -213,6 +256,8 @@ impl Kuvert {
             correction,
             key_inputs,
             hermes_command,
+            model_select,
+            model_choices,
             started: Instant::now(),
             focus: cx.focus_handle(),
             search,
@@ -571,6 +616,12 @@ impl Kuvert {
                 .key_inputs
                 .iter()
                 .any(|(_, e)| e.read(cx).focus_handle(cx).is_focused(window))
+            // The model picker, closed or open (its list holds the focus while open).
+            || self
+                .model_select
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
             || self
                 .drafts
                 .values()
@@ -580,6 +631,23 @@ impl Kuvert {
 
     fn search_focused(&self, window: &Window, cx: &App) -> bool {
         self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Refill the model picker when the runtime's model list or the saved model changed.
+    fn sync_model_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.core.read(cx).settings().model().as_str().to_string();
+        let choices = model_choices(&self.status.models, &current);
+        if choices != self.model_choices {
+            self.model_choices = choices.clone();
+            self.model_select.update(cx, |s, cx| {
+                s.set_items(SearchableVec::new(choices), window, cx)
+            });
+        }
+        let stale = self.model_select.read(cx).selected_value() != Some(&current);
+        if stale {
+            self.model_select
+                .update(cx, |s, cx| s.set_selected_value(&current, window, cx));
+        }
     }
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -891,6 +959,7 @@ impl Render for Kuvert {
         let p = self.pal();
         // Text inputs for the open item exist before the tree borrows the state.
         self.prepare_inputs(window, cx);
+        self.sync_model_select(window, cx);
         div()
             .id("root")
             .track_focus(&self.focus)

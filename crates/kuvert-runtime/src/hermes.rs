@@ -37,12 +37,13 @@ fn title_questions(n: usize) -> String {
     format!("Hermes が質問しています（{n} 件）")
 }
 
-/// `why` is the wait's own text (untrusted, shown as is), under the heading.
-fn notice(title: String, why: String, reason: &str, session_id: &str, cwd: Option<&str>) -> Notice {
+/// `why`, the line under the heading, is short data: the session. The wait's own text
+/// (command, question, error, report) is untrusted and long, and the body shows it in full.
+fn notice(title: String, reason: &str, session_id: &str, cwd: Option<&str>) -> Notice {
     Notice {
         title,
         reason: reason.to_owned(),
-        why,
+        why: format!("セッション {}", short(session_id)),
         who: "Hermes".to_owned(),
         crumbs: cwd.map(|c| vec![c.to_owned()]).unwrap_or_default(),
         reference: short(session_id),
@@ -78,7 +79,7 @@ pub fn wait_of(
     now: Timestamp,
     cwd: Option<&str>,
 ) -> Option<HermesWait> {
-    let (item_id, wait_ref, wait, why, reason, title) = match prompt {
+    let (item_id, wait_ref, wait, reason, title) = match prompt {
         Prompt::Approval {
             prompt_id,
             execution_generation,
@@ -94,11 +95,6 @@ pub fn wait_of(
             HermesWaitKind::ApprovalWait {
                 command: UntrustedText::new(command.clone()),
                 description: UntrustedText::new(description.clone()),
-            },
-            if description.is_empty() {
-                command.clone()
-            } else {
-                description.clone()
             },
             "承認待ち",
             TITLE_APPROVAL.to_owned(),
@@ -118,10 +114,6 @@ pub fn wait_of(
                     .map(|q| question(&q.question, &q.choices))
                     .collect(),
             },
-            questions
-                .first()
-                .map(|q| q.question.clone())
-                .unwrap_or_default(),
             "質問",
             title_questions(questions.len()),
         ),
@@ -139,7 +131,6 @@ pub fn wait_of(
             HermesWaitKind::ClarifyWait {
                 questions: vec![question(text, choices)],
             },
-            text.clone(),
             "質問",
             title_questions(1),
         ),
@@ -151,7 +142,7 @@ pub fn wait_of(
         wait_ref,
         wait,
         received_at: now,
-        notice: notice(title, why, reason, session_id, cwd),
+        notice: notice(title, reason, session_id, cwd),
     })
 }
 
@@ -162,17 +153,11 @@ fn turn_wait(
     now: Timestamp,
     cwd: Option<&str>,
 ) -> Option<HermesWait> {
-    let (title, why, reason) = match &kind {
-        HermesWaitKind::StoppedWait { error } => {
-            (TITLE_STOPPED, error.for_display().to_owned(), "停止")
-        }
-        HermesWaitKind::TurnEndedWait { report } => (
-            TITLE_DONE,
-            report.for_display().chars().take(120).collect(),
-            "完了報告",
-        ),
+    let (title, reason) = match &kind {
+        HermesWaitKind::StoppedWait { .. } => (TITLE_STOPPED, "停止"),
+        HermesWaitKind::TurnEndedWait { .. } => (TITLE_DONE, "完了報告"),
         HermesWaitKind::ApprovalWait { .. } | HermesWaitKind::ClarifyWait { .. } => {
-            (TITLE_APPROVAL, String::new(), "")
+            (TITLE_APPROVAL, "")
         }
     };
     Some(HermesWait {
@@ -183,7 +168,7 @@ fn turn_wait(
         },
         wait: kind,
         received_at: now,
-        notice: notice(title.to_owned(), why, reason, session_id, cwd),
+        notice: notice(title.to_owned(), reason, session_id, cwd),
     })
 }
 
@@ -574,6 +559,29 @@ mod tests {
         };
         assert!(matches!(w.wait, HermesWaitKind::StoppedWait { .. }));
         assert!(report_of(&fixture("post_llm_call")).is_some());
+    }
+
+    #[test]
+    fn the_line_under_the_heading_is_the_session_not_the_report() {
+        let report = "## 変更の概要\n\n- 正規化を追加\n- 書き出しを分けた";
+        let Some(HermesSignal::WaitOpened(w)) = signal_of(
+            &fixture("on_session_end.completed"),
+            Timestamp::from_secs(1),
+            Some(report),
+        ) else {
+            panic!("opened");
+        };
+        let why = &w.notice.why;
+        assert!(why.starts_with("セッション "), "{why}");
+        assert!(!why.contains('\n') && !why.contains('#'), "{why}");
+        let HermesWaitKind::TurnEndedWait { report: body } = &w.wait else {
+            panic!("a report");
+        };
+        assert_eq!(
+            body.for_display(),
+            report,
+            "the body keeps the whole report"
+        );
     }
 
     #[test]
