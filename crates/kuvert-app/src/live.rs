@@ -2,19 +2,19 @@
 //! 写して Linear で開く, 作れなかった), and the settings for keys, the model and Hermes.
 
 use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::select::Select;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kuvert_core::display::button_text;
 use kuvert_core::domain::queue::{
     ActionKind, Connection, Content, Item, LinearTodo, ProposalState, Source, proposal_of,
 };
-use kuvert_core::domain::simple_types::ModelId;
 use kuvert_runtime::runtime::{HermesState, LinkState};
 use kuvert_secrets::Secret;
 
 use crate::app::{Core, Kuvert, Msg};
 use crate::theme::{MONO, Pal, TEXT_CAPTION, TEXT_SM};
-use crate::ui::{Variant, badge, block_title, btn_key, button, icon, segment, segmented, switch};
+use crate::ui::{Variant, badge, block_title, btn_key, button, icon, switch};
 
 fn meta(p: &Pal, text: impl Into<SharedString>) -> Div {
     div()
@@ -425,22 +425,11 @@ impl Kuvert {
                 )
             })
             .collect();
-        let current = s.settings().model().as_str().to_string();
-        let mut models = st.models.clone();
-        if !models.contains(&current) {
-            models.insert(0, current.clone());
-        }
         let model = vec![row(
             name("モデル", None),
-            segmented(&p)
-                .children(models.into_iter().filter_map(|m| {
-                    let id = ModelId::parse(&m).ok()?;
-                    let on = m == current;
-                    Some(
-                        segment(SharedString::from(format!("model-{m}")), &p, m, on)
-                            .on_click(self.on(Msg::SetModel(id), cx)),
-                    )
-                }))
+            div()
+                .w(px(260.))
+                .child(Select::new(&self.model_select).menu_width(px(260.)))
                 .into_any_element(),
         )];
         let hermes_state = match &st.hermes {
