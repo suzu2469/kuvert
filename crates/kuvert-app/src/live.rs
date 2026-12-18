@@ -40,18 +40,6 @@ fn content_lines(item: &Item, content: &Content) -> Vec<String> {
     }
 }
 
-/// The rationale line under the title: the proposal's reason, else the item's own.
-pub(crate) fn why_line(s: &Core, it: &Item) -> String {
-    match proposal_of(s.db(), it.id()) {
-        ProposalState::Proposed(p) if !p.note().rationale.for_display().is_empty() => {
-            p.note().rationale.for_display().to_string()
-        }
-        ProposalState::Proposed(_)
-        | ProposalState::NoProposal
-        | ProposalState::ProposalFailed(_) => it.notice().why.clone(),
-    }
-}
-
 /// The action the proposal recommends (its button is the primary one).
 pub(crate) fn recommended(s: &Core, it: &Item) -> Option<ActionKind> {
     match proposal_of(s.db(), it.id()) {
@@ -155,6 +143,8 @@ impl Kuvert {
             ProposalState::Proposed(pr) => {
                 let kind = pr.kind();
                 let lines = content_lines(it, pr.content());
+                // The model's reason (untrusted), wrapped inside the card.
+                let rationale = pr.note().rationale.for_display().trim().to_string();
                 let linear = match &pr.note().linear_todo {
                     LinearTodo::LinearSteps { comment, state } if it.source() == Source::Linear => {
                         Some((
@@ -188,6 +178,14 @@ impl Kuvert {
                                 .child("作り直せなかった")
                         })),
                 )
+                .children((!rationale.is_empty()).then(|| {
+                    div()
+                        .min_w(px(0.))
+                        .text_size(px(TEXT_SM))
+                        .line_height(relative(1.6))
+                        .text_color(p.ink2)
+                        .child(rationale)
+                }))
                 .children(lines.into_iter().map(|l| {
                     div()
                         .px(px(12.))
