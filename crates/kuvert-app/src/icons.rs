@@ -91,6 +91,10 @@ const ICONS: &[(&str, &str)] = &[
     ),
     ("menu", r#"<path d="M4 7h16M4 12h16M4 17h16"/>"#),
     (
+        "copy",
+        r#"<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>"#,
+    ),
+    (
         "alert",
         r#"<path d="M12 4.5 3 19.5h18z"/><path d="M12 10v4M12 16.75v.1"/>"#,
     ),
@@ -167,7 +171,7 @@ mod tests {
             ActionKind::Deny,
             ActionKind::AllowForSession,
             ActionKind::AnswerAgent,
-            ActionKind::SetStatus,
+            ActionKind::SendInstruction,
             ActionKind::Rerun,
             ActionKind::MarkDone,
             ActionKind::Archive,

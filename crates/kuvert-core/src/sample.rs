@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::domain::queue::{
     BundledThread, Check, ConfirmDisplay, Connection, DestructiveChange, EntryState, Item,
-    ItemBody, Message, Notice, Outage, Question, Source, Sources, UnconfirmedDraft,
+    ItemBody, Message, Notice, Outage, Question, Source, SourceRef, Sources, UnconfirmedDraft,
 };
 use crate::domain::simple_types::{ItemId, Timestamp, UntrustedText};
 use crate::domain::summarize_inflow::{DayCount, SourceCounts};
@@ -109,7 +109,6 @@ struct ItemDto {
     thread: Option<Vec<MessageDto>>,
     draft: Option<String>,
     questions: Option<Vec<QuestionDto>>,
-    next_status: Option<String>,
     checks: Option<Vec<CheckDto>>,
     checks_more: Option<u32>,
     bundle: Option<Vec<BundleDto>>,
@@ -260,7 +259,6 @@ impl TryFrom<ItemDto> for Item {
             },
             "issue" => ItemBody::Issue {
                 body: untrusted(dto.body, "body")?,
-                next_status: need(dto.next_status, key, "nextStatus")?,
             },
             "ci" => ItemBody::Ci {
                 checks: need(dto.checks, key, "checks")?
@@ -315,6 +313,7 @@ impl TryFrom<ItemDto> for Item {
             },
             destructive,
             body,
+            SourceRef::Other,
         ))
     }
 }

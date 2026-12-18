@@ -3,19 +3,13 @@
 //! 文書: docs/workflows/reconnect-source.md
 //! 仕様: docs/workflows/reconnect-source.qnt（ステップ）、docs/workflows/decision-queue.qnt（状態の遷移・守る性質・シナリオ）
 
-use super::dependencies::QueueStore;
 use super::queue::{Connection, DecisionQueue, QueueEvent, Saved, Source};
 
-/// 依存の答え: 再認証する（Reauthenticate）
+/// 依存の答え: 再認証する（Reauthenticate。API キーを入れ直して読めたか。runtime が答える）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReauthResult {
     ReauthSucceeded,
     ReauthRejected,
-}
-
-/// 依存: 再認証する（Reauthenticate。OAuth、API キーの入れ直し、キーチェーン）
-pub trait Reauthenticate {
-    fn reauthenticate(&self, source: Source) -> ReauthResult;
 }
 
 /// 失敗（ReconnectError）
@@ -52,18 +46,4 @@ pub fn reconnect_source(
             ))
         }
     }
-}
-
-/// ワークフロー: 読み込み → 再認証が必要か → 再認証する（依存）→ 判断（reconnect_source）→ 保存。失敗したら何も保存しない
-pub fn run(
-    store: &mut impl QueueStore,
-    reauthenticate: &impl Reauthenticate,
-    source: Source,
-) -> Result<Vec<QueueEvent>, ReconnectError> {
-    let db = store.load();
-    let source = ensure_needs_reauth(&db, source)?;
-    let saved = reconnect_source(&db, source, reauthenticate.reauthenticate(source))?;
-    let events = saved.events().to_vec();
-    store.save(saved);
-    Ok(events)
 }

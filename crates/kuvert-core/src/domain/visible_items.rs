@@ -4,7 +4,7 @@
 
 use super::queue::{Item, Source};
 
-/// 並び順。既定は「Hermes の待ちを先に、あとは届いた順」（合意 4）
+/// 並び順。既定は「Hermes の待ちを先に、あとは届いた順」（合意 4）。後回しにした項目は最後（合意 B9）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Sort {
     #[default]
@@ -53,10 +53,14 @@ pub fn visible_items<'a>(queue: &'a [Item], query: &VisibleItemsQuery<'_>) -> Ve
         let newest = b.received_at().cmp(&a.received_at());
         let oldest = a.received_at().cmp(&b.received_at());
         match query.sort {
-            Sort::HermesFirst => {
-                let hermes = |item: &Item| item.source() != Source::Hermes;
-                hermes(a).cmp(&hermes(b)).then(oldest)
-            }
+            // 後回しにした項目は最後に、後回しにした順（キューの順。並べ替えは安定）に並べる（合意 B9）
+            Sort::HermesFirst => match (a.skipped(), b.skipped()) {
+                (false, false) => {
+                    let hermes = |item: &Item| item.source() != Source::Hermes;
+                    hermes(a).cmp(&hermes(b)).then(oldest)
+                }
+                (skipped_a, skipped_b) => skipped_a.cmp(&skipped_b),
+            },
             Sort::Newest => newest,
             Sort::Oldest => oldest,
             Sort::BySource => a.source().order().cmp(&b.source().order()).then(newest),

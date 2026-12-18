@@ -6,15 +6,25 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kuvert_core::display::{
     Button, InflowPage, Tone, button_label, button_text, buttons, confirm_category_label,
-    edit_count, is_ready, key_for, share_text, source_text, verb,
+    edit_count, is_ready, key_for, reflection_text, share_text, source_text, verb,
 };
 use kuvert_core::domain::queue::{
-    ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer, Reflection,
-    Source, unanswered_count,
+    ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer, Source,
+    UnconfirmedDraft, unanswered_count,
 };
 use kuvert_core::domain::simple_types::{Grace, Timestamp};
 use kuvert_core::domain::visible_items::Sort;
-use kuvert_core::session::{Mode, Session, View};
+use kuvert_core::session::{Mode, View};
+
+use crate::app::{Core, system_now};
+use crate::live::{recommended, why_line};
+use kuvert_core::domain::queue::Reflection;
+use kuvert_runtime::runtime::HermesState;
+
+/// The "now" relative times are written against: the sample's fixed now, or the clock.
+fn shown_now(s: &Core) -> Timestamp {
+    s.sample_now().unwrap_or_else(system_now)
+}
 use kuvert_core::time::{fmt_long, fmt_short, hm, wait_text};
 
 use crate::app::{Kuvert, Msg};
@@ -57,7 +67,7 @@ fn ms(t: Timestamp) -> u64 {
 }
 
 impl Kuvert {
-    fn on(
+    pub(crate) fn on(
         &self,
         msg: Msg,
         cx: &Context<Self>,
@@ -75,8 +85,18 @@ impl Kuvert {
             return;
         };
         match it.body() {
-            ItemBody::Thread { draft, .. } | ItemBody::Mail { draft, .. } => {
-                self.draft_input(it.id(), draft.text(), window, cx);
+            ItemBody::Thread { draft, .. }
+            | ItemBody::Mail { draft, .. }
+            | ItemBody::TurnEnded { draft, .. }
+            | ItemBody::AgentStopped { draft, .. } => {
+                if !self.drafts.contains_key(it.id()) {
+                    let text = self.initial_draft(it.id(), draft.text(), draft.original(), cx);
+                    if text != draft.text() {
+                        // The proposal's text becomes the draft (still editable).
+                        self.core.update(cx, |s, _| s.edit_draft(text.clone()));
+                    }
+                    self.draft_input(it.id(), &text, window, cx);
+                }
             }
             ItemBody::Clarify { questions } => {
                 for (q, question) in questions.iter().enumerate() {
@@ -93,6 +113,8 @@ impl Kuvert {
 
     pub(crate) fn sidebar(&self, cx: &Context<Self>) -> Div {
         let p = self.pal();
+        // Live: only the sources kuvert reads now (Hermes, Linear).
+        let sample = self.core.read(cx).sample_now().is_some();
         let s = self.core.read(cx);
         let nav = |id: &'static str,
                    ic: &'static str,
@@ -186,19 +208,24 @@ impl Kuvert {
                             .text_color(p.muted)
                             .child("ソース"),
                     )
-                    .children(Source::ALL.map(|src| {
-                        let text = source_text(src);
-                        let on = view == View::Queue && filter == Some(src);
-                        nav(
-                            text.icon,
-                            text.icon,
-                            text.name,
-                            on,
-                            Some(s.count(Some(src))),
-                            broken.contains(&src),
-                        )
-                        .on_click(self.on(Msg::SetFilter(Some(src)), cx))
-                    })),
+                    .children(
+                        Source::ALL
+                            .into_iter()
+                            .filter(|&src| sample || matches!(src, Source::Hermes | Source::Linear))
+                            .map(|src| {
+                                let text = source_text(src);
+                                let on = view == View::Queue && filter == Some(src);
+                                nav(
+                                    text.icon,
+                                    text.icon,
+                                    text.name,
+                                    on,
+                                    Some(s.count(Some(src))),
+                                    broken.contains(&src),
+                                )
+                                .on_click(self.on(Msg::SetFilter(Some(src)), cx))
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -208,7 +235,7 @@ impl Kuvert {
                     .gap(px(4.))
                     .pl(px(8.))
                     .pr(px(4.))
-                    .child(badge(&p, "サンプル"))
+                    .when(sample, |d| d.child(badge(&p, "サンプル")))
                     .child(div().flex_1())
                     .child(
                         icon_button("theme", &p, if self.dark { "sun" } else { "moon" }).on_click(
@@ -225,20 +252,30 @@ impl Kuvert {
 
     pub(crate) fn main(&self, cx: &Context<Self>) -> AnyElement {
         let s = self.core.read(cx);
-        match (s.view(), s.mode()) {
+        let page = match (s.view(), s.mode()) {
             (View::Queue, Mode::Detail) if s.current().is_some() => {
                 self.detail(s, cx).into_any_element()
             }
             (View::Queue, _) => self.list(s, cx).into_any_element(),
-            (View::Log, _) => self.log_page(s).into_any_element(),
+            (View::Log, _) => self.log_page(s, cx).into_any_element(),
             (View::Metrics, _) => self.metrics_page(s).into_any_element(),
             (View::Settings, _) => self.settings_page(s, cx).into_any_element(),
-        }
+        };
+        let banner = (s.view() == View::Queue)
+            .then(|| self.failed_banner(cx))
+            .flatten();
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .children(banner)
+            .child(div().flex_1().min_h(px(0.)).child(page))
+            .into_any_element()
     }
 
     // ---------- queue: list ----------
 
-    fn list(&self, s: &Session, cx: &Context<Self>) -> Div {
+    fn list(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let xs = s.visible();
         let sel = s.selected().cloned();
@@ -249,7 +286,7 @@ impl Kuvert {
             (Sort::Oldest, "古い順"),
             (Sort::BySource, "ソース別"),
         ];
-        let now = ms(s.sample_now());
+        let now = ms(shown_now(s));
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last = None;
         for it in &xs {
@@ -441,6 +478,7 @@ impl Kuvert {
                             .child(format!("{} · {}", n.reason, n.reference)),
                     ),
             )
+            .children(it.skipped().then(|| badge(&p, "後回し")))
             .child(
                 div()
                     .flex_none()
@@ -452,12 +490,12 @@ impl Kuvert {
 
     // ---------- queue: one item ----------
 
-    fn detail(&self, s: &Session, cx: &Context<Self>) -> Div {
+    fn detail(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let Some(it) = s.current() else {
             return div();
         };
-        let now = ms(s.sample_now());
+        let now = ms(shown_now(s));
         let (i, n) = s.position().unwrap_or((1, 1));
         let src = source_text(it.source());
         let mut crumbs = vec![src.name.to_string()];
@@ -536,7 +574,7 @@ impl Kuvert {
                                                     .items_center()
                                                     .gap(px(8.))
                                                     .child(icon(src.icon, 16., p.ink))
-                                                    .child(it.notice().why.clone())
+                                                    .child(why_line(s, it))
                                                     .child(div().text_color(p.muted).child(
                                                         format!(
                                                             "· {}",
@@ -544,8 +582,9 @@ impl Kuvert {
                                                         ),
                                                     )),
                                             )
-                                            .child(self.actions(it, cx)),
+                                            .child(self.actions(s, it, cx)),
                                     )
+                                    .children(self.proposal_block(s, it, cx))
                                     .children(self.body(it, now, cx)),
                             )
                             .child(self.props(it, now)),
@@ -553,16 +592,21 @@ impl Kuvert {
             )
     }
 
-    fn actions(&self, it: &Item, cx: &Context<Self>) -> Div {
+    fn actions(&self, s: &Core, it: &Item, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let mut main: Vec<AnyElement> = Vec::new();
         let mut tail: Vec<AnyElement> = Vec::new();
+        let recommended = recommended(s, it);
         for (k, b) in buttons(it).into_iter().enumerate() {
             let text = button_text(b);
             let external = b == Button::Open;
+            let primary = match recommended {
+                Some(kind) => b == Button::Act(kind),
+                None => k == 0,
+            };
             let variant = if external || text.quiet {
                 Variant::Ghost
-            } else if k == 0 {
+            } else if primary {
                 Variant::Primary
             } else {
                 Variant::Secondary
@@ -615,6 +659,35 @@ impl Kuvert {
             .pt(px(4.))
             .children(main)
             .when(!tail.is_empty(), |d| d.child(div().flex_1()).children(tail))
+    }
+
+    /// The draft block under a thread, a mail, a turn report or a stop: title, badge, edit count, field.
+    fn draft_block(&self, it: &Item, draft: &UnconfirmedDraft, title: &'static str) -> AnyElement {
+        let p = self.pal();
+        let edits = edit_count(draft);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(block_title(&p, title))
+                    .child(badge(&p, "下書き"))
+                    .child(div().flex_1())
+                    .child(meta(
+                        &p,
+                        if edits > 0 {
+                            format!("編集 {edits} 文字")
+                        } else {
+                            "未編集".to_string()
+                        },
+                    )),
+            )
+            .children(self.drafts.get(it.id()).map(Textarea::new))
+            .into_any_element()
     }
 
     fn body(&self, it: &Item, now: u64, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -684,7 +757,9 @@ impl Kuvert {
                 ));
             }
             ItemBody::Issue { body, .. } | ItemBody::MergeReady { body } => {
-                out.push(block("本文", quote(body.for_display())))
+                if !body.for_display().trim().is_empty() {
+                    out.push(block("本文", quote(body.for_display())))
+                }
             }
             ItemBody::Ci {
                 checks,
@@ -773,32 +848,19 @@ impl Kuvert {
                         }))
                         .into_any_element(),
                 ));
-                let edits = edit_count(draft);
-                out.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(block_title(&p, "返信"))
-                                .child(badge(&p, "下書き"))
-                                .child(div().flex_1())
-                                .child(meta(
-                                    &p,
-                                    if edits > 0 {
-                                        format!("編集 {edits} 文字")
-                                    } else {
-                                        "未編集".to_string()
-                                    },
-                                )),
-                        )
-                        .children(self.drafts.get(it.id()).map(Textarea::new))
-                        .into_any_element(),
-                );
+                out.push(self.draft_block(it, draft, "返信"));
+            }
+            ItemBody::TurnEnded {
+                report: text,
+                draft,
+            }
+            | ItemBody::AgentStopped { error: text, draft } => {
+                let title = match it.body() {
+                    ItemBody::AgentStopped { .. } => "エラー",
+                    _ => "報告",
+                };
+                out.push(block(title, quote(text.for_display())));
+                out.push(self.draft_block(it, draft, "次の指示"));
             }
             ItemBody::Clarify { questions } => {
                 for (q, question) in questions.iter().enumerate() {
@@ -995,9 +1057,9 @@ impl Kuvert {
             .into_any_element()
     }
 
-    fn log_page(&self, s: &Session) -> Div {
+    fn log_page(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
-        let now = ms(s.sample_now());
+        let now = ms(shown_now(s));
         let state_cell = |state: EntryState| {
             let (ic, label) = match state {
                 EntryState::Pending => ("clock", "猶予中"),
@@ -1023,9 +1085,26 @@ impl Kuvert {
                 .find_anywhere(e.item_id())
                 .map(|it| it.notice().reference.clone())
                 .unwrap_or_default();
-            let reflected = match e.reflection() {
-                Reflection::NotReflected => "なし",
-                Reflection::Reflected => "反映済み",
+            let reflected = if e.reflection() == Reflection::SendFailed {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_color(p.danger)
+                    .child(reflection_text(e))
+                    .child(
+                        button(
+                            SharedString::from(format!("log-retry-{}", e.id().value())),
+                            &p,
+                            Variant::Secondary,
+                            false,
+                        )
+                        .child("再試行")
+                        .on_click(self.on(Msg::RetryReply(e.id()), cx)),
+                    )
+                    .into_any_element()
+            } else {
+                reflection_text(e).into_any_element()
             };
             vec![
                 fmt_long(ms(e.at()), now).into_any_element(),
@@ -1033,7 +1112,7 @@ impl Kuvert {
                 div().truncate().child(target).into_any_element(),
                 self.src_cell(e.source()),
                 state_cell(e.state()),
-                reflected.into_any_element(),
+                reflected,
             ]
         });
         let history = s.history().iter().map(|e| {
@@ -1056,14 +1135,14 @@ impl Kuvert {
                     ("対象", 0., false),
                     ("ソース", 150., false),
                     ("状態", 110., false),
-                    ("外部への反映", 120., false),
+                    ("外部への反映", 170., false),
                 ],
                 live.chain(history).collect(),
             ),
         )
     }
 
-    fn metrics_page(&self, s: &Session) -> Div {
+    fn metrics_page(&self, s: &Core) -> Div {
         match s.inflow() {
             Ok(page) => self.inflow_page(page),
             // No days or an inconsistent day: nothing to summarize.
@@ -1218,7 +1297,7 @@ impl Kuvert {
         )
     }
 
-    fn settings_page(&self, s: &Session, cx: &Context<Self>) -> Div {
+    fn settings_page(&self, s: &Core, cx: &Context<Self>) -> Div {
         let p = self.pal();
         let set = s.settings();
         let row = |lead: AnyElement, end: AnyElement| {
@@ -1268,8 +1347,10 @@ impl Kuvert {
                         .children(rows),
                 )
         };
+        let live = s.sample_now().is_none();
         let conn = Source::ALL
             .iter()
+            .filter(|&&src| !live || matches!(src, Source::Hermes | Source::Linear))
             .map(|&src| {
                 let text = source_text(src);
                 let status = match s.db().sources().get(src) {
@@ -1305,6 +1386,33 @@ impl Kuvert {
                             .child("再接続")
                             .on_click(self.on(Msg::Reconnect(src), cx)),
                         ),
+                };
+                let off = live
+                    && match src {
+                        Source::Hermes => !self.status.hermes_enabled,
+                        Source::Linear => !self.status.linear_key,
+                        Source::GitHub | Source::Gmail | Source::Slack | Source::ClaudeCode => {
+                            false
+                        }
+                    };
+                let status = if off {
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.muted)
+                        .child("未設定")
+                } else if src == Source::Hermes
+                    && let HermesState::TooOld { .. } = self.status.hermes
+                {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(TEXT_SM))
+                        .text_color(p.danger)
+                        .child(icon("alert", 14., p.danger))
+                        .child("v1.0.0 以上が必要")
+                } else {
+                    status
                 };
                 row(
                     name(text.name, Some(s.via(src).to_string()), Some(text.icon)),
@@ -1380,7 +1488,13 @@ impl Kuvert {
                 .flex()
                 .flex_col()
                 .gap(px(32.))
-                .child(group("接続", conn))
+                .when(!live, |d| d.child(group("接続", conn)))
+                .children(
+                    self.settings_live(s, cx)
+                        .into_iter()
+                        .filter(|_| live)
+                        .map(|(title, rows)| group(title, rows)),
+                )
                 .child(group("送る前の確認", confirm))
                 .child(group("動作", behaviour)),
         )

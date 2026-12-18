@@ -8,7 +8,8 @@ bin=$1
 png=$2
 mkdir -p "$(dirname "$png")"
 
-KUVERT_EXIT_AFTER_MS=15000 "$bin" &
+# The fictional sample, in memory, no network (KUVERT_SAMPLE is a test-only switch).
+KUVERT_SAMPLE=1 KUVERT_EXIT_AFTER_MS=15000 "$bin" &
 pid=$!
 sleep 8
 screencapture -x "$png"

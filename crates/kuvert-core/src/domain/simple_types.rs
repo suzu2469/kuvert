@@ -1,7 +1,8 @@
 //! 制約付きの単純型（newtype とスマートコンストラクタ）。
 //!
 //! 文書: docs/glossary.md、docs/workflows/README.md（Rust への対応）
-//! 仕様: docs/workflows/queue.qnt（ItemId, EntryId, Time, GRACE_CHOICES, isBlank）、
+//! 仕様: docs/workflows/queue.qnt（ItemId, EntryId, Time, GRACE_CHOICES, isBlank, ModelId, DEFAULT_MODEL）、
+//!       ingest-linear.qnt（linearCursor）、apply-to-source.qnt（idempotencyKey）、
 //!       docs/workflows/summarize-inflow.qnt（Share の Percent）
 
 use std::fmt;
@@ -104,11 +105,7 @@ pub struct ReplyText(String);
 
 impl ReplyText {
     pub fn parse(raw: &str) -> Result<ReplyText, ValidationError> {
-        if raw.trim().is_empty() {
-            Err(ValidationError::Blank("ReplyText"))
-        } else {
-            Ok(ReplyText(raw.to_string()))
-        }
+        non_blank(raw, "ReplyText").map(ReplyText)
     }
 
     pub fn as_str(&self) -> &str {
@@ -172,6 +169,99 @@ impl EntryId {
     }
 }
 
+/// 空でも空白だけでもない文（ReplyText・InstructionText・CorrectionText の共通の検査。queue.qnt の isBlank の逆）
+fn non_blank(raw: &str, what: &'static str) -> Result<String, ValidationError> {
+    if raw.trim().is_empty() {
+        Err(ValidationError::Blank(what))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+/// エージェントへの次の指示（InstructionText）。空でも空白だけでもない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstructionText(String);
+
+impl InstructionText {
+    pub fn parse(raw: &str) -> Result<InstructionText, ValidationError> {
+        non_blank(raw, "InstructionText").map(InstructionText)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 直しの文章（CorrectionText）。提案を作り直すときに自分が書く。空でも空白だけでもない
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorrectionText(String);
+
+impl CorrectionText {
+    pub fn parse(raw: &str) -> Result<CorrectionText, ValidationError> {
+        non_blank(raw, "CorrectionText").map(CorrectionText)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 提案を作るモデル（ModelId）。空でない。既定は claude-opus-5-5（A2）
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelId(String);
+
+impl ModelId {
+    pub const DEFAULT: &'static str = "claude-opus-5-5";
+
+    pub fn parse(raw: &str) -> Result<ModelId, ValidationError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Err(ValidationError::Blank("ModelId"))
+        } else {
+            Ok(ModelId(trimmed.to_string()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for ModelId {
+    fn default() -> ModelId {
+        ModelId(ModelId::DEFAULT.to_string())
+    }
+}
+
+/// Linear の読み取りのカーソル（LinearCursor）。この更新時刻までの通知は処理した（kuvert の中だけにある）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LinearCursor(Timestamp);
+
+impl LinearCursor {
+    pub const fn at(updated_at: Timestamp) -> LinearCursor {
+        LinearCursor(updated_at)
+    }
+
+    pub const fn updated_at(self) -> Timestamp {
+        self.0
+    }
+}
+
+/// 冪等キー（IdempotencyKey）。監査ログの記録から決まり、送り直しても変わらない（prompt.submit の input_id）
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IdempotencyKey(String);
+
+impl IdempotencyKey {
+    /// 記録 ID と項目 ID から作る（項目 ID は待ちごとに違うので、保存先を作り直しても重ならない）
+    pub fn of(entry: EntryId, item: &ItemId) -> IdempotencyKey {
+        IdempotencyKey(format!("kuvert-{}-{}", item.as_str(), entry.value()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +273,10 @@ mod tests {
         assert!(ReplyText::parse("").is_err());
         assert!(ReplyText::parse("  \n").is_err());
         assert!(ReplyText::parse("OK").is_ok());
+        assert!(InstructionText::parse(" \t").is_err());
+        assert!(CorrectionText::parse("").is_err());
+        assert!(ModelId::parse(" ").is_err());
+        assert_eq!(ModelId::default().as_str(), "claude-opus-5-5");
         assert!(Percent::parse(101).is_err());
         assert_eq!(Percent::parse(100).map(Percent::value), Ok(100));
         assert!(Grace::from_seconds(7).is_err());

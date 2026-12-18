@@ -3,10 +3,9 @@
 //! 文書: docs/workflows/snooze-item.md
 //! 仕様: docs/workflows/snooze-item.qnt（ステップ）、docs/workflows/decision-queue.qnt（状態の遷移・守る性質・シナリオ）
 
-use super::dependencies::{Clock, QueueStore};
 use super::queue::{
-    Awaiting, Confirmation, DecisionQueue, Item, Operation, QueueEvent, Saved, SnoozeOption,
-    index_of, is_snoozable, start_grace,
+    Awaiting, Basis, Confirmation, DecisionQueue, Item, Operation, Saved, SnoozeOption, index_of,
+    is_snoozable, start_grace,
 };
 use super::simple_types::{ItemId, Timestamp};
 
@@ -76,19 +75,7 @@ pub fn snooze_item(
             until,
         },
         Confirmation::NoDialogNeeded,
+        Basis::ByHand,
         now,
     ))
-}
-
-/// ワークフロー: 読み込み → 判断（snooze_item）→ 保存。失敗したら何も保存しない
-pub fn run(
-    store: &mut impl QueueStore,
-    clock: &impl Clock,
-    resolve: &impl ResolveSnoozeTime,
-    command: &SnoozeItemCommand,
-) -> Result<Vec<QueueEvent>, SnoozeItemError> {
-    let saved = snooze_item(&store.load(), command, clock.now(), resolve)?;
-    let events = saved.events().to_vec();
-    store.save(saved);
-    Ok(events)
 }

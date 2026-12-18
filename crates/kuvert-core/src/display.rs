@@ -2,10 +2,11 @@
 //!
 //! 文言は design/app.js のまま（日本語、説明文なし）。
 
+use crate::domain::apply_to_source::{ReplyPlan, plan_reply};
 use crate::domain::choose_action::build_content;
 use crate::domain::queue::{
-    ActionKind, ConfirmCategory, Content, Item, ItemBody, ItemKind, Operation, Preview,
-    SnoozeOption, Source, UnconfirmedDraft, actions_for, is_snoozable,
+    ActionKind, AuditEntry, ConfirmCategory, Content, Item, ItemKind, Operation, Preview,
+    Reflection, SnoozeOption, Source, UnconfirmedDraft, actions_for, is_snoozable,
 };
 use crate::domain::simple_types::Timestamp;
 use crate::domain::summarize_inflow::{InflowSummary, Share};
@@ -86,7 +87,7 @@ pub fn button_text(button: Button) -> ButtonText {
                 )
             },
             ActionKind::AnswerAgent => t("回答する", Some("send"), None, "回答する", "回答"),
-            ActionKind::SetStatus => t("", Some("progress"), None, "変更する", "状態を変更"),
+            ActionKind::SendInstruction => t("指示を送る", Some("send"), None, "送る", "次の指示"),
             ActionKind::Rerun => t(
                 "失敗したジョブを再実行",
                 Some("refresh"),
@@ -124,7 +125,11 @@ pub fn opens_source(kind: ItemKind) -> bool {
         | ItemKind::Ci
         | ItemKind::MergeReady
         | ItemKind::Bundle => true,
-        ItemKind::Permission | ItemKind::Thread | ItemKind::Clarify => false,
+        ItemKind::Permission
+        | ItemKind::Thread
+        | ItemKind::Clarify
+        | ItemKind::TurnEnded
+        | ItemKind::AgentStopped => false,
     }
 }
 
@@ -157,14 +162,9 @@ pub fn button_for_key(item: &Item, key: char) -> Option<Button> {
     all.into_iter().find(|b| button_text(*b).key == Some(key))
 }
 
-/// ボタンの文字。「状態を変更」は次の状態を出す
-pub fn button_label(item: &Item, button: Button) -> String {
-    match (item.body(), button) {
-        (ItemBody::Issue { next_status, .. }, Button::Act(ActionKind::SetStatus)) => {
-            next_status.clone()
-        }
-        _ => button_text(button).label.to_string(),
-    }
+/// ボタンの文字
+pub fn button_label(_item: &Item, button: Button) -> String {
+    button_text(button).label.to_string()
 }
 
 /// 今押せるか（送信は空でない下書き、回答は選択肢すべて。判断は「操作の中身を作る」と同じ）
@@ -202,6 +202,17 @@ pub fn verb(operation: &Operation) -> String {
     }
 }
 
+/// 監査ログの「外部への反映」。Hermes に返事しない操作は「反映しない」
+pub fn reflection_text(entry: &AuditEntry) -> &'static str {
+    match (plan_reply(entry), entry.reflection()) {
+        (ReplyPlan::NoSend, _) => "反映しない",
+        (ReplyPlan::SendToHermes(_), Reflection::NotReflected) => "送信待ち",
+        (ReplyPlan::SendToHermes(_), Reflection::Reflected) => "届いた",
+        (ReplyPlan::SendToHermes(_), Reflection::SendFailed) => "送れなかった",
+        (ReplyPlan::SendToHermes(_), Reflection::NotAnswerable) => "答えられなかった",
+    }
+}
+
 /// 確認ダイアログに出すもの
 pub struct ConfirmView {
     pub title: String,
@@ -233,6 +244,7 @@ pub fn confirm_view(preview: &Preview) -> ConfirmView {
     };
     let body = match preview.content() {
         Content::ReplyBody(text) => Some(text.as_str().to_string()),
+        Content::Instruction(text) => Some(text.as_str().to_string()),
         Content::NoContent | Content::AgentAnswers(_) => None,
     };
     ConfirmView {

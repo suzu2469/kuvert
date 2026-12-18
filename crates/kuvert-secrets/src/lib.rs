@@ -8,16 +8,54 @@ pub const SERVICE: &str = "kuvert";
 pub enum Secret {
     AnthropicApiKey,
     LinearApiKey,
+    /// The HMAC secret Hermes signs its outbound webhooks with. kuvert generates it once.
+    HermesWebhookSecret,
 }
 
 impl Secret {
-    pub const ALL: [Secret; 2] = [Secret::AnthropicApiKey, Secret::LinearApiKey];
+    pub const ALL: [Secret; 3] = [
+        Secret::AnthropicApiKey,
+        Secret::LinearApiKey,
+        Secret::HermesWebhookSecret,
+    ];
 
     pub fn account(self) -> &'static str {
         match self {
             Secret::AnthropicApiKey => "anthropic-api-key",
             Secret::LinearApiKey => "linear-api-key",
+            Secret::HermesWebhookSecret => "hermes-webhook-secret",
         }
+    }
+}
+
+/// The credential store under one service name: [`SERVICE`] for the app, another (such as
+/// `kuvert-selftest`) for tests, so a person's own keys are never touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keyring {
+    service: String,
+}
+
+impl Keyring {
+    pub fn new(service: impl Into<String>) -> Keyring {
+        Keyring {
+            service: service.into(),
+        }
+    }
+
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub fn get(&self, secret: Secret) -> Result<Option<String>, Error> {
+        get_in(&self.service, secret)
+    }
+
+    pub fn set(&self, secret: Secret, value: &str) -> Result<(), Error> {
+        set_in(&self.service, secret, value)
+    }
+
+    pub fn delete(&self, secret: Secret) -> Result<(), Error> {
+        delete_in(&self.service, secret)
     }
 }
 
@@ -91,7 +129,14 @@ mod tests {
     #[test]
     fn account_names_are_the_agreed_ones() {
         let accounts: Vec<_> = Secret::ALL.iter().map(|s| s.account()).collect();
-        assert_eq!(accounts, ["anthropic-api-key", "linear-api-key"]);
+        assert_eq!(
+            accounts,
+            [
+                "anthropic-api-key",
+                "linear-api-key",
+                "hermes-webhook-secret"
+            ]
+        );
     }
 
     #[test]

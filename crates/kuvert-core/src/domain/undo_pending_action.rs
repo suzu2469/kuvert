@@ -3,8 +3,7 @@
 //! 文書: docs/workflows/undo-pending-action.md
 //! 仕様: docs/workflows/undo-pending-action.qnt（ステップ）、docs/workflows/decision-queue.qnt（状態の遷移・守る性質・シナリオ）
 
-use super::dependencies::{Clock, QueueStore};
-use super::queue::{DecisionQueue, PendingAction, PendingSlot, QueueEvent, Saved};
+use super::queue::{DecisionQueue, PendingAction, PendingSlot, Saved};
 use super::simple_types::Timestamp;
 
 /// 失敗（UndoError）
@@ -33,18 +32,11 @@ pub fn ensure_within_grace(p: &PendingAction, now: Timestamp) -> Result<&Pending
     }
 }
 
-/// 取り消す（UndoPendingAction）: 猶予中の操作 → 猶予の間か → 項目を元の位置に戻し、記録を取り消しにする（PendingAction → UndoneAction）
+/// 取り消す（UndoPendingAction）: 猶予中の操作 → 猶予の間か → 項目を元の位置に戻し（解消済みの待ちなら解消済みへ）、
+/// 記録を取り消しにする（PendingAction → UndoneAction）
 pub fn undo_pending_action(db: &DecisionQueue, now: Timestamp) -> Result<Saved, UndoError> {
     let found = find_pending(db)?;
     let p = ensure_within_grace(found, now)?;
     let undone = p.clone().undo();
     Ok(Saved::new(db.clone().into_undone(undone), Vec::new()))
-}
-
-/// ワークフロー: 読み込み → 判断（undo_pending_action）→ 保存。失敗したら何も保存しない
-pub fn run(store: &mut impl QueueStore, clock: &impl Clock) -> Result<Vec<QueueEvent>, UndoError> {
-    let saved = undo_pending_action(&store.load(), clock.now())?;
-    let events = saved.events().to_vec();
-    store.save(saved);
-    Ok(events)
 }

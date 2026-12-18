@@ -1,27 +1,27 @@
 //! 画面の状態（どの画面・どの項目を見ているか、メニュー）と、ワークフローの呼び出し。
 //!
 //! ドメインの外（アプリケーションの層）。判断はドメインのワークフローに任せ、ここは
-//! 入力をワークフローのコマンドにし、成功したら選んでいる項目を動かすだけ。
+//! 入力を Engine への Command にし、成功したら選んでいる項目を動かすだけ。保存と外部の呼び出しは Engine
+//! （本物は kuvert-runtime）。
 
 use crate::calendar::JstCalendar;
+use crate::command::{Change, Command, Request, WorkflowError};
 use crate::display::{InflowPage, Tone, inflow_page};
-use crate::domain::answer_confirmation::{self, AnswerConfirmationError, ConfirmationAnswer};
-use crate::domain::choose_action::{self, ChooseActionCommand, ChooseActionError};
+use crate::domain::answer_confirmation::ConfirmationAnswer;
+use crate::domain::choose_action::{ChooseActionCommand, ChooseActionError};
 use crate::domain::dependencies::Clock;
-use crate::domain::finalize_pending_action;
 use crate::domain::queue::{
     ActionKind, Awaiting, ConfirmCategory, Connection, DecisionQueue, EntryState, Item,
     PendingAction, PendingSlot, QuestionAnswer, QueueEvent, Settings, Source, is_snoozable,
 };
-use crate::domain::reconnect_source::{self, Reauthenticate, ReconnectError};
-use crate::domain::simple_types::{Grace, ItemId, Timestamp};
-use crate::domain::snooze_item::{self, SnoozeItemCommand, SnoozeItemError};
+use crate::domain::reconnect_source::ReauthResult;
+use crate::domain::remake_proposal::RemakeProposalCommand;
+use crate::domain::simple_types::{EntryId, Grace, ItemId, ModelId, Timestamp};
+use crate::domain::snooze_item::{SnoozeItemCommand, SnoozeItemError};
 use crate::domain::summarize_inflow::{self, DayCount, LoadDailyInflow, SummarizeInflowError};
-use crate::domain::undo_pending_action::{self, UndoError};
 use crate::domain::visible_items::{Sort, VisibleItemsQuery, visible_items};
-use crate::domain::wake_snoozed_items;
+use crate::engine::{Engine, MemoryEngine};
 use crate::sample::{DailyInflow, PastEntry, SampleData};
-use crate::store::InMemoryQueue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -45,13 +45,28 @@ pub enum Menu {
     Keys,
 }
 
-/// サンプルの読むだけのデータ（日ごとの件数・過去の監査ログ・接続の方法）
-struct Catalog {
-    now: Timestamp,
-    history: Vec<PastEntry>,
-    daily: Vec<DailyInflow>,
-    via: Vec<(Source, String)>,
-    baseline_inbox_zero_min: u32,
+/// 読むだけのデータ（日ごとの件数・過去の監査ログ・接続の方法）。サンプルではサンプルから、実際の取り込みでは
+/// runtime が渡す
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    /// サンプルの「今」（実際の取り込みでは None。時計は OS の時刻）
+    pub now: Option<Timestamp>,
+    pub history: Vec<PastEntry>,
+    pub daily: Vec<DailyInflow>,
+    pub via: Vec<(Source, String)>,
+    pub baseline_inbox_zero_min: u32,
+}
+
+impl Catalog {
+    pub fn of_sample(sample: &SampleData) -> Catalog {
+        Catalog {
+            now: Some(sample.now),
+            history: sample.history.clone(),
+            daily: sample.daily.clone(),
+            via: sample.via.clone(),
+            baseline_inbox_zero_min: sample.baseline_inbox_zero_min,
+        }
+    }
 }
 
 impl LoadDailyInflow for Catalog {
@@ -60,18 +75,8 @@ impl LoadDailyInflow for Catalog {
     }
 }
 
-/// 依存の実装: 再認証（サンプルでは押せば通る。モックと同じ）
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SampleReauth;
-
-impl Reauthenticate for SampleReauth {
-    fn reauthenticate(&self, _source: Source) -> reconnect_source::ReauthResult {
-        reconnect_source::ReauthResult::ReauthSucceeded
-    }
-}
-
-pub struct Session {
-    store: InMemoryQueue,
+pub struct Session<E: Engine> {
+    engine: E,
     catalog: Catalog,
     calendar: JstCalendar,
     view: View,
@@ -85,18 +90,20 @@ pub struct Session {
     tone: Tone,
 }
 
-impl Session {
-    pub fn new(sample: SampleData) -> Session {
+impl Session<MemoryEngine> {
+    /// サンプルの項目をメモリに置いた画面（テスト用）
+    pub fn sample(sample: SampleData) -> Session<MemoryEngine> {
+        let catalog = Catalog::of_sample(&sample);
         let db = DecisionQueue::new(sample.items, sample.sources, Settings::default());
+        Session::new(MemoryEngine::new(db), catalog)
+    }
+}
+
+impl<E: Engine> Session<E> {
+    pub fn new(engine: E, catalog: Catalog) -> Session<E> {
         let mut s = Session {
-            store: InMemoryQueue::new(db),
-            catalog: Catalog {
-                now: sample.now,
-                history: sample.history,
-                daily: sample.daily,
-                via: sample.via,
-                baseline_inbox_zero_min: sample.baseline_inbox_zero_min,
-            },
+            engine,
+            catalog,
             calendar: JstCalendar,
             view: View::Queue,
             mode: Mode::List,
@@ -115,10 +122,13 @@ impl Session {
     // ---------- 読むだけ ----------
 
     pub fn db(&self) -> &DecisionQueue {
-        self.store.db()
+        self.engine.db()
     }
-    pub fn outbox(&self) -> &[QueueEvent] {
-        self.store.outbox()
+    pub fn engine(&self) -> &E {
+        &self.engine
+    }
+    pub fn engine_mut(&mut self) -> &mut E {
+        &mut self.engine
     }
     pub fn view(&self) -> View {
         self.view
@@ -150,8 +160,8 @@ impl Session {
     pub fn settings(&self) -> &Settings {
         self.db().settings()
     }
-    /// サンプルの「今」。アプリは起動からの経過時間を足して時計にする
-    pub fn sample_now(&self) -> Timestamp {
+    /// サンプルの「今」（サンプルのときだけ）。アプリは起動からの経過時間を足して時計にする
+    pub fn sample_now(&self) -> Option<Timestamp> {
         self.catalog.now
     }
     pub fn history(&self) -> &[PastEntry] {
@@ -342,29 +352,31 @@ impl Session {
 
     pub fn edit_draft(&mut self, text: String) {
         if let Some(id) = self.current().map(|item| item.id().clone()) {
-            self.store.change(|db| db.edit_draft(&id, text));
+            self.engine.change(Change::EditDraft(id, text));
         }
     }
 
     pub fn answer_question(&mut self, index: usize, answer: QuestionAnswer) {
         if let Some(id) = self.current().map(|item| item.id().clone()) {
-            self.store
-                .change(|db| db.answer_question(&id, index, answer));
+            self.engine
+                .change(Change::AnswerQuestion(id, index, answer));
         }
     }
 
     pub fn set_confirm(&mut self, category: ConfirmCategory, on: bool) {
-        self.store.change(|db| {
-            let settings = db.settings().with_confirm(category, on);
-            db.change_settings(settings)
-        });
+        let settings = self.settings().clone().with_confirm(category, on);
+        self.engine.change(Change::Settings(settings));
     }
 
     pub fn set_grace(&mut self, grace: Grace) {
-        self.store.change(|db| {
-            let settings = db.settings().with_grace(grace);
-            db.change_settings(settings)
-        });
+        let settings = self.settings().clone().with_grace(grace);
+        self.engine.change(Change::Settings(settings));
+    }
+
+    /// 提案を作るモデル（作ってある提案は作り直さない）
+    pub fn set_model(&mut self, model: ModelId) {
+        let settings = self.settings().clone().with_model(model);
+        self.engine.change(Change::Settings(settings));
     }
 
     pub fn set_write_back(&mut self, on: bool) {
@@ -382,22 +394,93 @@ impl Session {
         &mut self,
         kind: ActionKind,
         clock: &impl Clock,
-    ) -> Result<Vec<QueueEvent>, ChooseActionError> {
-        let item_id = self
-            .current()
-            .map(|item| item.id().clone())
-            .ok_or(ChooseActionError::ItemNotInQueue)?;
+    ) -> Result<Vec<QueueEvent>, WorkflowError> {
+        let item_id =
+            self.current()
+                .map(|item| item.id().clone())
+                .ok_or(WorkflowError::ChooseAction(
+                    ChooseActionError::ItemNotInQueue,
+                ))?;
         let at = self.visible_index(&item_id);
-        let events = choose_action::run(
-            &mut self.store,
-            clock,
-            &ChooseActionCommand {
+        let events = self.engine.execute(
+            Command::ChooseAction(ChooseActionCommand {
                 item_id: item_id.clone(),
                 kind,
-            },
+            }),
+            clock.now(),
         )?;
         self.after_commit(&item_id, at);
         Ok(events)
+    }
+
+    /// 提案をそのまま承認する（選んでいる項目の）
+    pub fn accept_proposal(
+        &mut self,
+        clock: &impl Clock,
+    ) -> Result<Vec<QueueEvent>, WorkflowError> {
+        let item_id =
+            self.current()
+                .map(|item| item.id().clone())
+                .ok_or(WorkflowError::ChooseAction(
+                    ChooseActionError::ItemNotInQueue,
+                ))?;
+        let at = self.visible_index(&item_id);
+        let events = self
+            .engine
+            .execute(Command::Accept(item_id.clone()), clock.now())?;
+        self.after_commit(&item_id, at);
+        Ok(events)
+    }
+
+    /// 後回しにする（選んでいる項目を）。表示している同じ位置の項目に移る
+    pub fn skip(&mut self, clock: &impl Clock) -> Result<Vec<QueueEvent>, WorkflowError> {
+        let item_id =
+            self.current()
+                .map(|item| item.id().clone())
+                .ok_or(WorkflowError::ChooseAction(
+                    ChooseActionError::ItemNotInQueue,
+                ))?;
+        let at = self.visible_index(&item_id);
+        let events = self
+            .engine
+            .execute(Command::Skip(item_id.clone()), clock.now())?;
+        let rest = self.visible();
+        self.selected = at
+            .and_then(|i| rest.get(i).or(rest.first()))
+            .map(|item| item.id().clone());
+        self.normalize();
+        Ok(events)
+    }
+
+    /// 直しの文章で提案を作り直す（結果は後で状態に現れる）
+    pub fn remake_proposal(&mut self, correction: String) {
+        if let Some(item_id) = self.current().map(|item| item.id().clone()) {
+            self.engine.request(Request::Remake(RemakeProposalCommand {
+                item_id,
+                correction,
+            }));
+        }
+    }
+
+    /// 「作れなかった」の「もう一度」
+    pub fn retry_proposal(&mut self) {
+        if let Some(item_id) = self.current().map(|item| item.id().clone()) {
+            self.engine.request(Request::Propose(item_id));
+        }
+    }
+
+    /// 「送れなかった」の再試行
+    pub fn retry_reply(&mut self, entry: EntryId) {
+        self.engine.request(Request::Reply(entry));
+    }
+
+    /// 保存先の最新を読み直す（取り込み・提案・返事で変わった）。変わったら true
+    pub fn sync(&mut self) -> bool {
+        let changed = self.engine.sync();
+        if changed {
+            self.normalize();
+        }
+        changed
     }
 
     /// 送る前の確認に答える
@@ -405,13 +488,15 @@ impl Session {
         &mut self,
         answer: ConfirmationAnswer,
         clock: &impl Clock,
-    ) -> Result<Vec<QueueEvent>, AnswerConfirmationError> {
+    ) -> Result<Vec<QueueEvent>, WorkflowError> {
         let shown = match self.db().awaiting() {
             Awaiting::NoDialog => None,
             Awaiting::Showing(preview) => Some(preview.item().id().clone()),
         };
         let at = shown.as_ref().and_then(|id| self.visible_index(id));
-        let events = answer_confirmation::run(&mut self.store, clock, answer)?;
+        let events = self
+            .engine
+            .execute(Command::AnswerConfirmation(answer), clock.now())?;
         if let Some(id) = shown {
             self.after_commit(&id, at);
         }
@@ -423,30 +508,27 @@ impl Session {
         &mut self,
         option: crate::domain::queue::SnoozeOption,
         clock: &impl Clock,
-    ) -> Result<Vec<QueueEvent>, SnoozeItemError> {
+    ) -> Result<Vec<QueueEvent>, WorkflowError> {
         let Menu::Snooze(item_id) = self.menu.clone() else {
-            return Err(SnoozeItemError::NotInQueue);
+            return Err(WorkflowError::Snooze(SnoozeItemError::NotInQueue));
         };
         self.menu = Menu::Closed;
         let at = self.visible_index(&item_id);
-        let calendar = self.calendar;
-        let events = snooze_item::run(
-            &mut self.store,
-            clock,
-            &calendar,
-            &SnoozeItemCommand {
+        let events = self.engine.execute(
+            Command::Snooze(SnoozeItemCommand {
                 item_id: item_id.clone(),
                 option,
-            },
+            }),
+            clock.now(),
         )?;
         self.after_commit(&item_id, at);
         Ok(events)
     }
 
     /// 取り消す。戻した項目を選ぶ
-    pub fn undo(&mut self, clock: &impl Clock) -> Result<Vec<QueueEvent>, UndoError> {
+    pub fn undo(&mut self, clock: &impl Clock) -> Result<Vec<QueueEvent>, WorkflowError> {
         let restored = self.pending().map(|p| p.item().id().clone());
-        let events = undo_pending_action::run(&mut self.store, clock)?;
+        let events = self.engine.execute(Command::Undo, clock.now())?;
         if restored.is_some() {
             self.selected = restored;
         }
@@ -456,19 +538,29 @@ impl Session {
 
     /// 時計: 猶予が切れていれば確定し、時刻が来たスヌーズを戻す。何か変わったら true
     pub fn tick(&mut self, clock: &impl Clock) -> bool {
-        let finalized = finalize_pending_action::run(&mut self.store, clock).is_ok();
-        let woken = wake_snoozed_items::run(&mut self.store, clock) > 0;
+        let finalized = self.engine.execute(Command::Finalize, clock.now()).is_ok();
+        let before = self.db().snoozed().len();
+        let woken = self.engine.execute(Command::Wake, clock.now()).is_ok()
+            && self.db().snoozed().len() < before;
+        let synced = self.engine.sync();
         self.normalize();
-        finalized || woken
+        finalized || woken || synced
     }
 
-    /// ソースに再接続する
+    /// ソースに再接続する（再認証の答えを添えて）
     pub fn reconnect(
         &mut self,
         source: Source,
-        reauthenticate: &impl Reauthenticate,
-    ) -> Result<Vec<QueueEvent>, ReconnectError> {
-        reconnect_source::run(&mut self.store, reauthenticate, source)
+        reauth: ReauthResult,
+        clock: &impl Clock,
+    ) -> Result<Vec<QueueEvent>, WorkflowError> {
+        self.engine
+            .execute(Command::Reconnect(source, reauth), clock.now())
+    }
+
+    /// 再接続を頼む（鍵を確かめるのは runtime）
+    pub fn request_reconnect(&mut self, source: Source) {
+        self.engine.request(Request::Reconnect(source));
     }
 
     // ---------- 選んでいる項目 ----------
