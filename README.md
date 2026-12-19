@@ -51,6 +51,7 @@ node design/test/flow.mjs        # HTML モックの動作確認。Chrome が要
 | `crates/kuvert-app` | GPUI の画面とキー操作 |
 | `crates/kuvert-hermes` | Hermes Agent との連携（webhook の受信とゲートウェイへの返事） |
 | `crates/kuvert-linear` | Linear の通知を読む（読み取り専用） |
+| `crates/kuvert-slack` | Slack Web API のクライアント（ユーザートークン。DTO を返すだけで、まだ runtime からは使わない） |
 | `crates/kuvert-claude` | Claude API（構造化出力とモデル一覧） |
 | `crates/kuvert-secrets` | API キーを OS の資格情報ストアに置く |
 | `conformance/hermes` | 実際の Hermes を相手にした連携の確認スクリプトと記録 |

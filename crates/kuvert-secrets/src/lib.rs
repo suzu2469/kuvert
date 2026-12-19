@@ -10,13 +10,16 @@ pub enum Secret {
     LinearApiKey,
     /// The HMAC secret Hermes signs its outbound webhooks with. kuvert generates it once.
     HermesWebhookSecret,
+    /// A Slack user token (`xoxp-`), which reads and writes as the person who installed the app.
+    SlackUserToken,
 }
 
 impl Secret {
-    pub const ALL: [Secret; 3] = [
+    pub const ALL: [Secret; 4] = [
         Secret::AnthropicApiKey,
         Secret::LinearApiKey,
         Secret::HermesWebhookSecret,
+        Secret::SlackUserToken,
     ];
 
     pub fn account(self) -> &'static str {
@@ -24,6 +27,7 @@ impl Secret {
             Secret::AnthropicApiKey => "anthropic-api-key",
             Secret::LinearApiKey => "linear-api-key",
             Secret::HermesWebhookSecret => "hermes-webhook-secret",
+            Secret::SlackUserToken => "slack-user-token",
         }
     }
 }
@@ -134,7 +138,8 @@ mod tests {
             [
                 "anthropic-api-key",
                 "linear-api-key",
-                "hermes-webhook-secret"
+                "hermes-webhook-secret",
+                "slack-user-token"
             ]
         );
     }

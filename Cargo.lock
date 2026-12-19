@@ -3644,6 +3644,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuvert-slack"
+version = "0.2.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

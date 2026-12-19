@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "channel": "C0EXAMPLE1",
+  "ts": "1797420000.000700",
+  "message": {
+    "type": "message",
+    "user": "U0EXAMPLE1",
+    "text": "Approved. Ship it",
+    "ts": "1797420000.000700",
+    "thread_ts": "1797412800.000100"
+  }
+}

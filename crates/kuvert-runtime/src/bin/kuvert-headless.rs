@@ -265,6 +265,7 @@ fn main() {
         ("anthropic", Secret::AnthropicApiKey),
         ("linear", Secret::LinearApiKey),
         ("hermes_webhook_secret", Secret::HermesWebhookSecret),
+        ("slack", Secret::SlackUserToken),
     ] {
         if let Some(v) = first.get(key).and_then(Value::as_str) {
             let _ = kuvert_runtime::secrets::Secrets::set(&secrets, secret, v);

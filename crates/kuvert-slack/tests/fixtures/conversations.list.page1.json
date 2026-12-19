@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "channels": [
+    {
+      "id": "D0EXAMPLE1",
+      "created": 1797000000,
+      "is_im": true,
+      "is_org_shared": false,
+      "user": "U0EXAMPLE2",
+      "is_user_deleted": false,
+      "priority": 0
+    }
+  ],
+  "response_metadata": {
+    "next_cursor": "ZXhhbXBsZS1jdXJzb3ItMg=="
+  }
+}

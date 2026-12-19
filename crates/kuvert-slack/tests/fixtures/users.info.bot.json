@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "user": {
+    "id": "U0EXAMPLE3",
+    "team_id": "T0EXAMPLE1",
+    "name": "deploybot",
+    "deleted": false,
+    "is_bot": true,
+    "profile": {
+      "real_name": "Deploy Bot",
+      "display_name": "",
+      "bot_id": "B0EXAMPLE1"
+    }
+  }
+}

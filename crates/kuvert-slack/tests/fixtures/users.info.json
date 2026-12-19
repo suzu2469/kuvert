@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "user": {
+    "id": "U0EXAMPLE2",
+    "team_id": "T0EXAMPLE1",
+    "name": "rin",
+    "deleted": false,
+    "real_name": "Rin Example",
+    "tz": "Asia/Tokyo",
+    "is_bot": false,
+    "is_admin": false,
+    "profile": {
+      "real_name": "Rin Example",
+      "display_name": "rin.e",
+      "image_48": "https://example-co.slack.com/avatar/rin.png"
+    }
+  }
+}

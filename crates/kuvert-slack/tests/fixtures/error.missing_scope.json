@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "error": "missing_scope",
+  "needed": "search:read",
+  "provided": "channels:history,im:history,chat:write"
+}

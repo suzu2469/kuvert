@@ -1,0 +1,83 @@
+{
+  "ok": true,
+  "query": "to:me",
+  "messages": {
+    "total": 3,
+    "matches": [
+      {
+        "iid": "00000000-0000-4000-8000-000000000001",
+        "type": "message",
+        "team": "T0EXAMPLE1",
+        "channel": {
+          "id": "C0EXAMPLE1",
+          "name": "release",
+          "is_channel": true,
+          "is_group": false,
+          "is_im": false,
+          "is_mpim": false,
+          "is_private": false,
+          "is_shared": false,
+          "is_ext_shared": false,
+          "is_org_shared": false,
+          "is_pending_ext_shared": false,
+          "pending_shared": []
+        },
+        "user": "U0EXAMPLE2",
+        "username": "rin",
+        "ts": "1797412800.000100",
+        "text": "<@U0EXAMPLE1> can you approve the notes? build &lt;42&gt; &amp; tag :tada:",
+        "permalink": "https://example-co.slack.com/archives/C0EXAMPLE1/p1797412800000100"
+      },
+      {
+        "iid": "00000000-0000-4000-8000-000000000002",
+        "type": "message",
+        "team": "T0EXAMPLE1",
+        "channel": {
+          "id": "C0EXAMPLE1",
+          "name": "release",
+          "is_channel": true,
+          "is_mpim": false,
+          "is_private": false
+        },
+        "user": "U0EXAMPLE2",
+        "username": "rin",
+        "ts": "1797412900.000200",
+        "text": "ping <@U0EXAMPLE1>",
+        "permalink": "https://example-co.slack.com/archives/C0EXAMPLE1/p1797412900000200?thread_ts=1797412800.000100&cid=C0EXAMPLE1"
+      },
+      {
+        "iid": "00000000-0000-4000-8000-000000000003",
+        "type": "im",
+        "team": "T0EXAMPLE1",
+        "channel": {
+          "id": "D0EXAMPLE1",
+          "name": "U0EXAMPLE2",
+          "is_channel": false,
+          "is_group": false,
+          "is_im": true,
+          "is_mpim": false,
+          "is_private": true
+        },
+        "user": "",
+        "username": "deploy bot",
+        "ts": "1797413000.000300",
+        "text": "Deploy finished",
+        "permalink": "https://example-co.slack.com/archives/D0EXAMPLE1/p1797413000000300"
+      }
+    ],
+    "paging": {
+      "count": 100,
+      "total": 3,
+      "page": 1,
+      "pages": 1
+    },
+    "pagination": {
+      "total_count": 3,
+      "page": 1,
+      "per_page": 100,
+      "page_count": 1,
+      "first": 1,
+      "last": 3
+    }
+  }
+}

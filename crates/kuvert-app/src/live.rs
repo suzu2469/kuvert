@@ -365,12 +365,12 @@ impl Kuvert {
                 let (label, state) = match secret {
                     Secret::AnthropicApiKey => ("Anthropic API キー", link(&st.claude)),
                     Secret::LinearApiKey => ("Linear API キー", link(&st.linear)),
-                    Secret::HermesWebhookSecret => ("", String::new()),
+                    Secret::HermesWebhookSecret | Secret::SlackUserToken => ("", String::new()),
                 };
                 let set = match secret {
                     Secret::AnthropicApiKey => st.anthropic_key,
                     Secret::LinearApiKey => st.linear_key,
-                    Secret::HermesWebhookSecret => false,
+                    Secret::HermesWebhookSecret | Secret::SlackUserToken => false,
                 };
                 let reauth = *secret == Secret::LinearApiKey
                     && matches!(

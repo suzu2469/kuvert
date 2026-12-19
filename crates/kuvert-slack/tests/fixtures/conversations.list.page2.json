@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "channels": [
+    {
+      "id": "C0EXAMPLE2",
+      "name": "mpdm-mika--rin--sora-1",
+      "is_channel": false,
+      "is_group": true,
+      "is_im": false,
+      "is_mpim": true,
+      "is_private": true,
+      "is_archived": false,
+      "is_member": true,
+      "created": 1797000100,
+      "creator": "U0EXAMPLE2",
+      "num_members": 3
+    }
+  ],
+  "response_metadata": {
+    "next_cursor": ""
+  }
+}
