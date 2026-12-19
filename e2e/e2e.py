@@ -14,7 +14,9 @@ Checks (the brief's bar 2):
   3. a wait answered in the terminal is resolved and never answered by kuvert;
   4. a Linear notification becomes an item with a proposal, and Linear receives only queries;
   5. restarting on the same SQLite file restores the queue, with no duplicate items and no second
-     reply.
+     reply;
+  6. with the webhook port held by another program, reconcile and replies still reach Hermes, and
+     the port is taken once it is free.
 
 Usage (CI): python3 e2e/e2e.py --hermes-checkout hermes-agent --out "$RUNNER_TEMP/e2e"
 Writes OUT/summary.json and OUT/summary.md; exits 1 when a check fails.
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import subprocess
 import sys
 import time
@@ -118,7 +121,7 @@ class E2E(harness.Run):
                 raise harness.Failed("fake servers did not start")
             time.sleep(0.1)
 
-    def start_kuvert(self):
+    def start_kuvert(self, wait_port=True):
         env = dict(self.env)
         env.update({
             "KUVERT_DATA_DIR": str(self.data),
@@ -127,7 +130,7 @@ class E2E(harness.Run):
         })
         self.kuvert = Kuvert(self.kuvert_bin, env, self.kuvert_port, self.hermes, self.out / "kuvert.log")
         deadline = time.monotonic() + 30
-        while not harness.port_open(self.kuvert_port):
+        while wait_port and not harness.port_open(self.kuvert_port):
             if time.monotonic() > deadline:
                 raise harness.Failed("kuvert's webhook receiver did not open")
             time.sleep(0.1)
@@ -231,6 +234,38 @@ def scenarios(run: E2E, s: harness.Scenario):
     s.check("5: no second reply reached Hermes",
             {x: harness.decisions(run, x) for x in (sid, sid_c, sid_t)} == decisions_before, decisions_before)
     s.check("5: Linear still received only queries", all(r["is_query"] for r in linear_requests(run)), None)
+
+    # 6. another program holds the webhook port (a second kuvert): intake stops, but reconcile and
+    #    replies still reach Hermes through the gateway, and the port is taken once it is free
+    k.quit()
+    blocker = socket.socket()
+    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    blocker.bind(("127.0.0.1", run.kuvert_port))
+    blocker.listen()
+    try:
+        target_b = run.target("busy")
+        sid_b = run.ask_new("b", f"KUVERT_APPROVE:{target_b}")
+        pb = harness.opened(run, sid_b, "approval")["signal"]["prompt"]
+        b_id = f"hm-{pb['prompt_id']}"
+        run.start_kuvert(wait_port=False)
+        k = run.kuvert
+        sn = k.wait(30, "the busy port in the status", lambda sn: "port_busy" in sn["status"]["hermes"] and sn)
+        s.check("6: the status says the port is busy", "port_busy" in sn["status"]["hermes"], sn["status"])
+        got = k.wait(90, "the approval found by reconcile", lambda sn: (i := item(sn, b_id)) and i["proposal"] and i)
+        s.check("6: with the port busy, reconcile still finds the approval", got["destructive"], got)
+        k.send(f"accept {b_id}")
+        k.send("confirm")
+        e = k.wait(grace + 30, "the busy-port reply recorded",
+                   lambda sn: (es := entry_for(sn, b_id)) and es[0]["reflection"] != "not_reflected" and es[0])
+        s.check("6: with the port busy, the reply is delivered (届いた)", e["reflection"] == "reflected", e)
+        harness.turn_end(run, sid_b)
+        s.check("6: exactly one decision reached Hermes", harness.decisions(run, sid_b) == ["once"],
+                harness.decisions(run, sid_b))
+    finally:
+        blocker.close()
+    sn = k.wait(30, "the port taken again", lambda sn: "ready" in sn["status"]["hermes"] and sn)
+    s.check("6: once the port is free, kuvert receives webhooks again",
+            "ready" in sn["status"]["hermes"] and harness.port_open(run.kuvert_port), sn["status"])
 
 
 def main():

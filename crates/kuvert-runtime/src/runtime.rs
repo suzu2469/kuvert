@@ -43,6 +43,8 @@ use crate::{claude, linear};
 pub const POLL_EVERY: Duration = Duration::from_secs(60);
 /// B8: a failed Hermes reply is sent once more after this long.
 pub const RESEND_AFTER: Duration = Duration::from_secs(5);
+/// How often a webhook port another program holds (another kuvert) is tried again.
+pub const REBIND_EVERY: Duration = Duration::from_secs(5);
 
 const META_HERMES_ON: &str = "hermes.enabled";
 const META_HERMES_COMMAND: &str = "hermes.command";
@@ -392,6 +394,8 @@ struct Worker {
     in_flight: HashSet<i64>,
     link: Option<Arc<tokio::sync::Mutex<Link>>>,
     webhook: Option<Webhook>,
+    /// Set while the webhook port could not be opened: what [`Worker::rebind`] tries again.
+    unbound: Option<(HermesCommand, u16)>,
     deliveries: (mpsc::Sender<Received>, mpsc::Receiver<Received>),
     /// The latest assistant text per Hermes session (`post_llm_call`), a turn report's body.
     reports: HashMap<String, String>,
@@ -409,14 +413,17 @@ impl Worker {
             in_flight: HashSet::new(),
             link: None,
             webhook: None,
+            unbound: None,
             deliveries: mpsc::channel(256),
             reports: HashMap::new(),
         };
         w.reconfigure().await;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut poll = tokio::time::interval(POLL_EVERY);
+        let mut rebind = tokio::time::interval(REBIND_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        rebind.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let _ = w.jobs.send(Job::Outbox);
         loop {
             tokio::select! {
@@ -426,6 +433,7 @@ impl Worker {
                 },
                 Some(received) = w.deliveries.1.recv() => w.ingest_delivery(&received),
                 _ = tick.tick() => w.tick(),
+                _ = rebind.tick() => w.rebind().await,
                 _ = poll.tick() => {
                     w.poll_linear().await;
                     w.reconcile().await;
@@ -513,11 +521,27 @@ impl Worker {
                 h.task.abort();
             }
             self.link = None;
+            self.unbound = None;
             let mut st = self.shared.status();
             st.hermes = HermesState::Off;
             st.webhook_secret = None;
             return;
         }
+        let hermes = HermesCommand {
+            program: PathBuf::from(&command),
+            envs: Vec::new(),
+        };
+        // Replies and reconcile reach Hermes through its gateway, not through the webhook port:
+        // a port another program holds (a second kuvert) stops intake only.
+        self.link = Some(Arc::new(tokio::sync::Mutex::new(Link::new(hermes.clone()))));
+        self.open_hermes(hermes, port).await;
+        let _ = self.jobs.send(Job::Reconcile);
+    }
+
+    /// Open the webhook port, then check `hermes --version`. While the port cannot be opened,
+    /// [`Worker::rebind`] tries again every [`REBIND_EVERY`].
+    async fn open_hermes(&mut self, hermes: HermesCommand, port: u16) {
+        self.unbound = Some((hermes.clone(), port));
         let secret = match webhook_secret(self.shared.secrets.as_ref()) {
             Ok(s) => s,
             Err(e) => {
@@ -544,10 +568,7 @@ impl Worker {
                 }
             }
         }
-        let hermes = HermesCommand {
-            program: PathBuf::from(&command),
-            envs: Vec::new(),
-        };
+        self.unbound = None;
         let state = match hermes::version(&hermes).await {
             Ok(text) => match hermes::parse_version(&text) {
                 Some(v) if v >= MIN_VERSION => HermesState::Ready { version: text },
@@ -557,8 +578,17 @@ impl Worker {
             Err(message) => HermesState::NoCommand { message },
         };
         self.shared.status().hermes = state;
-        self.link = Some(Arc::new(tokio::sync::Mutex::new(Link::new(hermes))));
-        let _ = self.jobs.send(Job::Reconcile);
+    }
+
+    /// Try the webhook port again; once it is open, list the waits that opened meanwhile.
+    async fn rebind(&mut self) {
+        let Some((hermes, port)) = self.unbound.take() else {
+            return;
+        };
+        self.open_hermes(hermes, port).await;
+        if self.unbound.is_none() {
+            let _ = self.jobs.send(Job::Reconcile);
+        }
     }
 
     async fn listen(&self, port: u16, secret: &str) -> Result<tokio::task::JoinHandle<()>, String> {
