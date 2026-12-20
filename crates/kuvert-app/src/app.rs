@@ -26,7 +26,7 @@ use kuvert_core::domain::visible_items::Sort;
 use kuvert_core::sample::SampleData;
 use kuvert_core::session::{Catalog, Menu, Mode, Session, View};
 use kuvert_runtime::config::Config;
-use kuvert_runtime::runtime::{Runtime, Status};
+use kuvert_runtime::runtime::{Runtime, StartError, Status};
 use kuvert_runtime::secrets::{KeyringSecrets, MemorySecrets};
 use kuvert_secrets::{Keyring, Secret};
 
@@ -59,8 +59,8 @@ fn live_catalog() -> Catalog {
 }
 
 /// The app's data: the SQLite file and the credential store, or with `KUVERT_SAMPLE=1` the
-/// fictional sample in memory with no network.
-fn open_core() -> Core {
+/// fictional sample in memory with no network. `None`: another kuvert owns the data directory.
+pub(crate) fn open_core() -> Option<Core> {
     let config = Config::from_env();
     if config.sample
         && let Ok(sample) = SampleData::bundled()
@@ -69,12 +69,13 @@ fn open_core() -> Core {
         let db = DecisionQueue::new(sample.items, sample.sources, Settings::default());
         if let Ok(rt) = Runtime::start(config.clone(), Arc::new(MemorySecrets::default()), Some(db))
         {
-            return Session::new(rt, catalog);
+            return Some(Session::new(rt, catalog));
         }
     }
     let secrets = KeyringSecrets(Keyring::new(config.secret_service.clone()));
     match Runtime::start(config.clone(), Arc::new(secrets), None) {
-        Ok(rt) => Session::new(rt, live_catalog()),
+        Ok(rt) => Some(Session::new(rt, live_catalog())),
+        Err(StartError::AlreadyRunning) => None,
         Err(e) => {
             // The data file cannot be opened: run on an empty queue in memory.
             eprintln!("kuvert: {e}");
@@ -84,8 +85,30 @@ fn open_core() -> Core {
             };
             let rt = Runtime::start(memory, Arc::new(MemorySecrets::default()), None)
                 .unwrap_or_else(|e| panic!("kuvert: no store at all: {e}"));
-            Session::new(rt, live_catalog())
+            Some(Session::new(rt, live_catalog()))
         }
+    }
+}
+
+/// The window of a second kuvert on the same data directory: one line, no runtime.
+pub struct AlreadyRunning;
+
+impl Render for AlreadyRunning {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = theme::pal(matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ));
+        div()
+            .flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(p.bg)
+            .text_color(p.ink)
+            .font_family(theme::FONT)
+            .text_size(px(theme::TEXT_BASE))
+            .child(StartError::AlreadyRunning.to_string())
     }
 }
 
@@ -170,13 +193,13 @@ pub struct Kuvert {
 }
 
 impl Kuvert {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: Core, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         theme::apply(dark, cx);
-        let core = cx.new(|_| open_core());
+        let core = cx.new(|_| core);
         let status = core.read(cx).engine().status();
         let correction = cx.new(|cx| TextareaState::new(window, cx).rows(2));
         let key_inputs = [

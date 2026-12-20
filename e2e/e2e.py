@@ -19,7 +19,9 @@ Checks (the brief's bar 2):
      the port is taken once it is free;
   7. Slack: a DM and a mention come in; a thread reply and a reaction are delivered once; a send
      that timed out but landed is found by the check and not resent; one that never landed is sent
-     once more; a revoked token sets 再認証が必要; another user's token is refused on reconnect.
+     once more; a revoked token sets 再認証が必要; another user's token is refused on reconnect;
+  8. a second kuvert on the same data directory exits with kuvert はもう起動しています, and the
+     first keeps working.
 
 Usage (CI): python3 e2e/e2e.py --hermes-checkout hermes-agent --out "$RUNNER_TEMP/e2e"
 Writes OUT/summary.json and OUT/summary.md; exits 1 when a check fails.
@@ -125,7 +127,7 @@ class E2E(harness.Run):
                 raise harness.Failed("fake servers did not start")
             time.sleep(0.1)
 
-    def start_kuvert(self, wait_port=True):
+    def kuvert_env(self) -> dict:
         env = dict(self.env)
         env.update({
             "KUVERT_DATA_DIR": str(self.data),
@@ -135,7 +137,10 @@ class E2E(harness.Run):
             "KUVERT_SLACK_TIMEOUT_MS": "3000",
             "KUVERT_SLACK_CHECK_AFTER_MS": "2000",
         })
-        self.kuvert = Kuvert(self.kuvert_bin, env, self.kuvert_port, self.hermes, self.out / "kuvert.log")
+        return env
+
+    def start_kuvert(self, wait_port=True):
+        self.kuvert = Kuvert(self.kuvert_bin, self.kuvert_env(), self.kuvert_port, self.hermes, self.out / "kuvert.log")
         deadline = time.monotonic() + 30
         while wait_port and not harness.port_open(self.kuvert_port):
             if time.monotonic() > deadline:
@@ -377,6 +382,19 @@ def scenarios(run: E2E, s: harness.Scenario):
 
     # 7. Slack (e2e/fake_slack.py)
     slack_scenario(run, s, k, grace)
+
+    # 8. a second kuvert on the same data directory does not start; the first keeps working
+    second = subprocess.run(
+        [str(run.kuvert_bin), "--hermes", str(run.hermes), "--webhook-port", str(run.kuvert_port)],
+        input="{}\n", capture_output=True, text=True, env=run.kuvert_env(), timeout=30)
+    s.check("8: a second kuvert on the same data directory exits with kuvert はもう起動しています",
+            second.returncode != 0 and "kuvert はもう起動しています" in second.stderr.splitlines(),
+            {"code": second.returncode, "stderr": second.stderr[-500:]})
+    ts = slack(run, "post", channel="D0EXAMPLE1", user="U0EXAMPLE2", text="もう 1 つの kuvert の後")["ts"]
+    k.send("poll-slack")
+    sn = k.wait(30, "a DM after the second kuvert", lambda sn: item(sn, f"sl-D0EXAMPLE1-{ts}") and sn)
+    s.check("8: the first kuvert keeps working (a new DM comes in, the webhook port is open)",
+            harness.port_open(run.kuvert_port) and "ready" in sn["status"]["hermes"], sn["status"])
 
 
 def main():

@@ -36,10 +36,15 @@ fn main() {
                 app_id: Some("kuvert".into()),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::Kuvert::new(window, cx))
-            })
-            .expect("failed to open window");
+            let opened = match app::open_core() {
+                Some(core) => gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| app::Kuvert::new(core, window, cx))
+                })
+                .map(|_| ()),
+                None => gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| app::AlreadyRunning))
+                    .map(|_| ()),
+            };
+            opened.expect("failed to open window");
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

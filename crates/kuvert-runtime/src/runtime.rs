@@ -11,11 +11,14 @@
 //! apply-to-source.md (B8: one automatic resend after 5 s, then the person retries; C5: Slack is
 //! written ahead as 届いたか分からない, and a lost answer is checked after 30 s before one resend).
 //! One send per audit entry at a time: the decision to send and the claim on the entry are taken
-//! in one store transaction, so 再試行 and the automatic resend never both send.
+//! in one store transaction, so 再試行 and the automatic resend never both send. That claim lives in
+//! one process, so one runtime owns a data directory: a second one on the same directory does not
+//! start ([`StartError::AlreadyRunning`]), or two runtimes would send the same Slack reply twice.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{File, TryLockError};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -286,6 +289,44 @@ enum Sent {
     CheckFailed,
 }
 
+/// Why [`Runtime::start`] did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// Another kuvert holds the data directory's lock file.
+    #[error("kuvert はもう起動しています")]
+    AlreadyRunning,
+    #[error("lock file {path}: {source}")]
+    Lock {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Take the lock file that makes one runtime the owner of a data directory. The OS releases it
+/// when the process ends, so a crash leaves nothing to clean up; the file itself stays.
+fn lock_data_dir(dir: &Path) -> Result<File, StartError> {
+    let path = dir.join("kuvert.lock");
+    let opened = std::fs::create_dir_all(dir).and_then(|()| {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+    });
+    let file = opened.map_err(|source| StartError::Lock {
+        path: path.clone(),
+        source,
+    })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StartError::AlreadyRunning),
+        Err(TryLockError::Error(source)) => Err(StartError::Lock { path, source }),
+    }
+}
+
 /// The handle the UI holds. Dropping it stops the runtime thread.
 pub struct Runtime {
     shared: Arc<Shared>,
@@ -293,20 +334,25 @@ pub struct Runtime {
     db: DecisionQueue,
     seen: u64,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The data directory's lock (none for the sample). Last, so it is released after the
+    /// thread has stopped and the store is closed.
+    _lock: Option<File>,
 }
 
 impl Runtime {
-    /// Open the store (the SQLite file, or memory for the sample) and start the runtime thread.
-    /// `seed` is the sample's first state.
+    /// Lock the data directory, open the store (the SQLite file, or memory for the sample) and
+    /// start the runtime thread. `seed` is the sample's first state.
     pub fn start(
         config: Config,
         secrets: Arc<dyn Secrets>,
         seed: Option<DecisionQueue>,
-    ) -> Result<Runtime, StoreError> {
-        let (mut store, data_file) = if config.sample {
-            (Store::in_memory()?, None)
+    ) -> Result<Runtime, StartError> {
+        let (lock, mut store, data_file) = if config.sample {
+            (None, Store::in_memory()?, None)
         } else {
-            (Store::open(&config.database())?, Some(config.database()))
+            let lock = lock_data_dir(&config.data_dir)?;
+            let store = Store::open(&config.database())?;
+            (Some(lock), store, Some(config.database()))
         };
         if let Some(db) = &seed {
             store.seed(db)?;
@@ -360,6 +406,7 @@ impl Runtime {
             db,
             seen: 0,
             thread,
+            _lock: lock,
         })
     }
 

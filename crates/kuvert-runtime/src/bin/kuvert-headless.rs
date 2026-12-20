@@ -326,6 +326,7 @@ fn main() {
     let mut rt = match Runtime::start(config, Arc::new(secrets), None) {
         Ok(rt) => rt,
         Err(e) => {
+            eprintln!("{e}");
             println!("{}", json!({"ok": false, "error": e.to_string()}));
             std::process::exit(1);
         }
