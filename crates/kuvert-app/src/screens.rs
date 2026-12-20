@@ -5,12 +5,13 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use kuvert_core::display::{
-    Button, InflowPage, Tone, button_label, button_text, buttons, confirm_category_label,
-    edit_count, is_ready, key_for, reflection_text, share_text, source_text, verb,
+    Button, InflowPage, Tone, auth_problem_text, button_label, button_text, buttons,
+    confirm_category_label, edit_count, is_ready, key_for, reflection_text, share_text,
+    source_text, verb,
 };
 use kuvert_core::domain::queue::{
-    ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer, Source,
-    UnconfirmedDraft, unanswered_count,
+    ActionKind, ConfirmCategory, Connection, EntryState, Item, ItemBody, Question, QuestionAnswer,
+    ReactionPick, SlackReaction, Source, UnconfirmedDraft, actions_for, unanswered_count,
 };
 use kuvert_core::domain::simple_types::{Grace, Timestamp};
 use kuvert_core::domain::visible_items::Sort;
@@ -378,7 +379,9 @@ impl Kuvert {
                     .overflow_y_scroll()
                     .children(s.banners().into_iter().map(|src| {
                         let (since, error) = match s.db().sources().get(src) {
-                            Connection::NeedsReauth(o) => (ms(o.since), o.error.clone()),
+                            Connection::NeedsReauth(o) => {
+                                (ms(o.since), auth_problem_text(&o.problem))
+                            }
                             Connection::Connected => (0, String::new()),
                         };
                         let text = source_text(src);
@@ -689,6 +692,38 @@ impl Kuvert {
             .when(!tail.is_empty(), |d| d.child(div().flex_1()).children(tail))
     }
 
+    /// The 4 reactions (C4); the picked one is selected. Slack names never leave this set.
+    fn reaction_picker(&self, it: &Item, cx: &Context<Self>) -> AnyElement {
+        let p = self.pal();
+        let picked = match it.reaction() {
+            ReactionPick::ReactionPicked(name) => Some(name.clone()),
+            ReactionPick::NoReactionPicked => None,
+        };
+        div()
+            .flex()
+            .gap(px(8.))
+            .children(SlackReaction::ALL.into_iter().map(|r| {
+                let on = picked.as_deref() == Some(r.name());
+                let hover = p.hover;
+                div()
+                    .id(SharedString::from(format!("reaction-{}", r.name())))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if on { p.primary } else { p.border_control })
+                    .cursor_pointer()
+                    .text_size(px(18.))
+                    .when(on, |d| d.bg(p.selected))
+                    .when(!on, |d| d.hover(move |st| st.bg(hover)))
+                    .on_click(self.on(Msg::PickReaction(r.name()), cx))
+                    .child(r.emoji())
+            }))
+            .into_any_element()
+    }
+
     /// The draft block under a thread, a mail, a turn report or a stop: title, badge, edit count, field.
     fn draft_block(&self, it: &Item, draft: &UnconfirmedDraft, title: &'static str) -> AnyElement {
         let p = self.pal();
@@ -856,8 +891,14 @@ impl Kuvert {
                         .into_any_element(),
                 ));
             }
-            ItemBody::Thread { messages, draft } | ItemBody::Mail { messages, draft } => {
+            ItemBody::Thread {
+                messages, draft, ..
+            }
+            | ItemBody::Mail { messages, draft } => {
                 let last = messages.len().saturating_sub(1);
+                if let Some(slack) = it.source_ref().slack() {
+                    out.push(meta(&p, slack.label.clone()).into_any_element());
+                }
                 out.push(block(
                     "スレッド",
                     div()
@@ -895,6 +936,9 @@ impl Kuvert {
                         .into_any_element(),
                 ));
                 out.push(self.draft_block(it, draft, "返信"));
+                if actions_for(it.kind()).contains(&ActionKind::React) {
+                    out.push(block("リアクション", self.reaction_picker(it, cx)));
+                }
             }
             ItemBody::TurnEnded {
                 report: text,
@@ -1131,7 +1175,10 @@ impl Kuvert {
                 .find_anywhere(e.item_id())
                 .map(|it| it.notice().reference.clone())
                 .unwrap_or_default();
-            let reflected = if e.reflection() == Reflection::SendFailed {
+            let reflected = if matches!(
+                e.reflection(),
+                Reflection::SendFailed | Reflection::Unconfirmed
+            ) {
                 div()
                     .flex()
                     .items_center()
@@ -1396,7 +1443,7 @@ impl Kuvert {
         let live = s.sample_now().is_none();
         let conn = Source::ALL
             .iter()
-            .filter(|&&src| !live || matches!(src, Source::Hermes | Source::Linear))
+            .filter(|&&src| !live || matches!(src, Source::Hermes | Source::Linear | Source::Slack))
             .map(|&src| {
                 let text = source_text(src);
                 let status = match s.db().sources().get(src) {
@@ -1437,9 +1484,8 @@ impl Kuvert {
                     && match src {
                         Source::Hermes => !self.status.hermes_enabled,
                         Source::Linear => !self.status.linear_key,
-                        Source::GitHub | Source::Gmail | Source::Slack | Source::ClaudeCode => {
-                            false
-                        }
+                        Source::Slack => !self.status.slack_key,
+                        Source::GitHub | Source::Gmail | Source::ClaudeCode => false,
                     };
                 let status = if off {
                     div()

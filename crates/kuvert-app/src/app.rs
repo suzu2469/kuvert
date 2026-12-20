@@ -118,6 +118,8 @@ pub(crate) enum Msg {
     SetTone(Tone),
     EditDraft(String),
     Answer(usize, QuestionAnswer),
+    /// A reaction emoji for the open Slack item (its Slack name).
+    PickReaction(&'static str),
     /// The proposal as is (AcceptProposal).
     AcceptProposal,
     /// 作れなかった → もう一度.
@@ -177,13 +179,17 @@ impl Kuvert {
         let core = cx.new(|_| open_core());
         let status = core.read(cx).engine().status();
         let correction = cx.new(|cx| TextareaState::new(window, cx).rows(2));
-        let key_inputs = [Secret::AnthropicApiKey, Secret::LinearApiKey]
-            .into_iter()
-            .map(|k| {
-                let e = cx.new(|cx| InputState::new(window, cx).masked(true));
-                (k, e)
-            })
-            .collect();
+        let key_inputs = [
+            Secret::AnthropicApiKey,
+            Secret::LinearApiKey,
+            Secret::SlackUserToken,
+        ]
+        .into_iter()
+        .map(|k| {
+            let e = cx.new(|cx| InputState::new(window, cx).masked(true));
+            (k, e)
+        })
+        .collect();
         let hermes_command = cx.new(|cx| {
             let mut st = InputState::new(window, cx);
             st.set_value(status.hermes_command.clone(), window, cx);
@@ -365,6 +371,7 @@ impl Kuvert {
                 Msg::SetTone(t) => s.set_tone(t),
                 Msg::EditDraft(text) => s.edit_draft(text),
                 Msg::Answer(q, answer) => s.answer_question(q, answer),
+                Msg::PickReaction(name) => s.pick_reaction(name),
             }
         });
         if refocus && !self.typing(window, cx) {
@@ -464,7 +471,7 @@ impl Kuvert {
         true
     }
 
-    /// The failed Hermes replies, newest first (送れなかった).
+    /// The failed Hermes and Slack replies, newest first (送れなかった).
     pub(crate) fn failed_replies(&self, cx: &App) -> Vec<EntryId> {
         let s = self.core.read(cx);
         s.db()
@@ -498,7 +505,9 @@ impl Kuvert {
             ProposalState::Proposed(p) => match p.content() {
                 Content::ReplyBody(t) => t.as_str().to_string(),
                 Content::Instruction(t) => t.as_str().to_string(),
-                Content::NoContent | Content::AgentAnswers(_) => draft.to_string(),
+                Content::NoContent | Content::AgentAnswers(_) | Content::Reaction(_) => {
+                    draft.to_string()
+                }
             },
             ProposalState::NoProposal | ProposalState::ProposalFailed(_) => draft.to_string(),
         }

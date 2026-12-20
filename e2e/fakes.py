@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake Claude and fake Linear servers for kuvert's end-to-end test and GUI check.
+"""Fake Claude, fake Linear and fake Slack servers for kuvert's end-to-end test and GUI check.
 
 No real API is called. Both bind to 127.0.0.1 and log every request as JSONL.
 
@@ -12,8 +12,12 @@ action. The issue LUM-44, and any request containing `[fail]` (a correction, say
 Fake Linear (`POST /graphql`) serves the notifications in a JSON file (the GraphQL node shape),
 filtered by the `updatedAt > …` cursor, and records whether any request was not a query.
 
+Fake Slack (`/api/<method>`, e2e/fake_slack.py) keeps fictional conversations the test writes to
+through `/_control/…`, and records every call.
+
 Usage: python e2e/fakes.py --out DIR [--notifications FILE]
-Writes DIR/claude.port and DIR/linear.port, and DIR/claude-requests.jsonl, DIR/linear-requests.jsonl.
+Writes DIR/claude.port, DIR/linear.port and DIR/slack.port, and DIR/claude-requests.jsonl,
+DIR/linear-requests.jsonl.
 """
 from __future__ import annotations
 
@@ -24,6 +28,8 @@ import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import fake_slack
 
 MODELS = [
     {"type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "created_at": "2026-11-20T00:00:00Z"},
@@ -65,6 +71,8 @@ def proposal_for(body: dict) -> dict | None:
     if "send_instruction" in offered:
         return {"action": "send_instruction", "instruction": "テストを足して、もう一度実行してください。",
                 "rationale": "次の指示を推奨。"}
+    if "source: Slack" in text and "react" in offered and "[react]" in text:
+        return {"action": "react", "reaction": "eyes", "rationale": "見ますを推奨。"}
     if "send_reply" in offered:
         return {"action": "send_reply", "reply": "確認しました。ありがとうございます。", "rationale": "返信を推奨。"}
     return {"action": offered[0] if offered else "mark_done", "rationale": "おすすめです。"}
@@ -161,6 +169,9 @@ def main() -> None:
     serve(Claude, out, "claude", args.claude_port)
     serve(Linear, out, "linear", args.linear_port,
           notifications=Path(args.notifications) if args.notifications else None)
+    slack = ThreadingHTTPServer(("127.0.0.1", 0), fake_slack.handler(fake_slack.State(out)))
+    (out / "slack.port").write_text(str(slack.server_address[1]))
+    threading.Thread(target=slack.serve_forever, daemon=True).start()
     threading.Event().wait()
 
 

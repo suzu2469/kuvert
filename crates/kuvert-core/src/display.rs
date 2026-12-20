@@ -5,8 +5,8 @@
 use crate::domain::apply_to_source::{ReplyPlan, plan_reply};
 use crate::domain::choose_action::build_content;
 use crate::domain::queue::{
-    ActionKind, AuditEntry, ConfirmCategory, Content, Item, ItemKind, Operation, Preview,
-    Reflection, SnoozeOption, Source, UnconfirmedDraft, actions_for, is_snoozable,
+    ActionKind, AuditEntry, AuthProblem, ConfirmCategory, Content, Item, ItemKind, Operation,
+    Preview, Reflection, SnoozeOption, Source, UnconfirmedDraft, actions_for, is_snoozable,
 };
 use crate::domain::simple_types::Timestamp;
 use crate::domain::summarize_inflow::{InflowSummary, Share};
@@ -169,8 +169,19 @@ pub fn button_for_key(item: &Item, key: char) -> Option<Button> {
 }
 
 /// ボタンの文字
-pub fn button_label(_item: &Item, button: Button) -> String {
-    button_text(button).label.to_string()
+pub fn button_label(item: &Item, button: Button) -> String {
+    match (button, item.source()) {
+        (Button::Open, Source::Slack) => "Slack で開く".to_string(),
+        _ => button_text(button).label.to_string(),
+    }
+}
+
+/// 再認証が必要な理由（合意 C8）
+pub fn auth_problem_text(problem: &AuthProblem) -> String {
+    match problem {
+        AuthProblem::TokenRejected(code) => format!("トークンが無効（{code}）"),
+        AuthProblem::ScopeMissing(scope) => format!("権限が足りない（{scope}）"),
+    }
 }
 
 /// 今押せるか（送信は空でない下書き、回答は選択肢すべて。判断は「操作の中身を作る」と同じ）

@@ -21,6 +21,8 @@ pub struct Config {
     /// `KUVERT_SLACK_CHECK_AFTER_MS`: how long after a lost Slack answer the conversation is read
     /// (C5: 30 s).
     pub slack_check_after: Duration,
+    /// `KUVERT_SLACK_TIMEOUT_MS`: how long one Slack call may take (default 30 s).
+    pub slack_timeout: Duration,
     pub claude_base_url: String,
     /// The credential store service name (`kuvert`; tests use `kuvert-selftest`).
     pub secret_service: String,
@@ -39,6 +41,9 @@ impl Config {
             slack_check_after: var("KUVERT_SLACK_CHECK_AFTER_MS")
                 .and_then(|v| v.parse().ok())
                 .map_or(crate::slack::CHECK_AFTER, Duration::from_millis),
+            slack_timeout: var("KUVERT_SLACK_TIMEOUT_MS")
+                .and_then(|v| v.parse().ok())
+                .map_or(kuvert_slack::DEFAULT_TIMEOUT, Duration::from_millis),
             claude_base_url: var("KUVERT_CLAUDE_BASE_URL")
                 .unwrap_or_else(|| kuvert_claude::BASE_URL.to_owned()),
             secret_service: var("KUVERT_SECRET_SERVICE")

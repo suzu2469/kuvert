@@ -770,7 +770,7 @@ impl Worker {
         kuvert_slack::Client::with_endpoint(
             token,
             self.shared.config.slack_endpoint.clone(),
-            kuvert_slack::DEFAULT_TIMEOUT,
+            self.shared.config.slack_timeout,
         )
         .ok()
     }
