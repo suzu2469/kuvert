@@ -36,10 +36,12 @@ data ソースの接続（Connection） = 接続済み OR 再認証が必要
 ## イベントのつながり
 
 - 前: 画面の操作
-- 後: SourceReconnected → 取り込み（Linear なら、すぐに読む。[ingest-linear.md](ingest-linear.md)）
+- 後: SourceReconnected → 取り込み（Linear・Slack なら、すぐに読む。[ingest-linear.md](ingest-linear.md)、[ingest-slack.md](ingest-slack.md)）
 
 ## 決めたこと・未決事項
 
 - モックは押せば接続済みにする。本物は再認証が通ったときだけ接続済みにする。
 - 再接続してもキューの項目は変えない。
 - Linear の再認証は、個人の API キーを入れ直して資格情報ストア（Windows の資格情報マネージャー、macOS のキーチェーン）に保存し直すこと。
+- （3 回目）Slack の再認証は、自分の Slack アプリのユーザートークン（`xoxp-`）を設定に貼り直すこと（合意 C1）。`auth.test` が通り、前と同じワークスペース・同じユーザーのときだけ「通った」にする（別の人のトークンを貼ると、別の人として返信してしまうため）。初めての接続も同じ確かめをして、ワークスペースとユーザーの ID を覚える。
+- Slack が「再認証が必要」になるのは、読み取りか送信で、トークンが無効（`invalid_auth`・`token_revoked`・`account_inactive`）か権限が足りない（`missing_scope`）と分かったとき（合意 C8）。権限が足りないときは、足りない権限の名前を出し、Slack アプリの設定で足して入れ直す（トークンが変わる）よう案内する。

@@ -1,12 +1,13 @@
 // 判断待ちキュー（DecisionQueue）の状態の遷移と、ワークフローをまたいで守る性質
 //
 // 各ワークフローの判断（choose-action.qnt など）を import して使い、ここでは書き直さない。ここに書くのは、
-// 保存される状態、1回の実行ごとの遷移、利用者・時計・Linear・Hermes・Claude が変える世界、守る性質、届いてほしい結果、
+// 保存される状態、1回の実行ごとの遷移、利用者・時計・Linear・Hermes・Slack・Claude が変える世界、守る性質、届いてほしい結果、
 // シナリオ。流れの説明は README.md と各ワークフローの文書。
 // 検査（このフォルダーで実行する）:
 //   quint typecheck decision-queue.qnt
 //   quint test decision-queue.qnt
-//   quint run decision-queue.qnt --max-steps=30 --max-samples=20000
+//   quint run decision-queue.qnt --max-steps=45 --max-samples=50000
+//   （3 回目で Slack の組を足し、10 歩に 3 歩が Slack になったので、合意済みの組が前と同じだけ動くよう 45 歩にした）
 //
 // 仕様に書いたこと / 書かなかったこと:
 // - 保存先は1つ（Db）。1回のワークフローの実行を、Db への1回の書き込みとアウトボックスへの追記で表す。
@@ -20,6 +21,13 @@
 // - Hermes への送信はトランザクションの外。送る（replySend）と記録する（replyRecord）を別の遷移にし、その間で
 //   落ちる（crashAfterSend）も書いた。Hermes が受け付けたのに応答が届かない（ResponseLost）も書いた。
 // - Claude の答えは、検査では候補の集合から選ぶ（呼べない、形が崩れた、表にない操作、合わない中身、正しい提案）。
+// - Slack（3 回目）: 会話は2つ（スレッド C0EXAMPLE1-t1 と DM D0EXAMPLE1）。他の人の投稿、自分が Slack で直接答える、
+//   スレッドが消える、は世界の変化。定期の読み取りは、世界にあるメッセージ・答えから知らせを選ぶ（何度でも、古いものも）。
+//   Slack への送信は、送る前の記録（Unconfirmed）を保存する遷移（replySend）、送って結果を記録する遷移（slackPost）、
+//   確かめる遷移（replySend の SlackCheckFirst）に分けた。送信と記録の間で落ちる・送る前に落ちる・時間切れで届くか
+//   分からない（slackLimbo。後で届くか、届かずに終わる）も書いた。
+// - 前提（Slack）: 確かめるのは、時間切れになった送信の行方が決まった後（slackLimbo にその記録の送信がない）。実装では、
+//   時間切れから十分に待ってから読む（合意 C5）。確かめは、その記録の投稿（同じ文面の自分の投稿）を見つける。
 module decisionQueue {
 
   import queue.* from "./queue"
@@ -37,6 +45,7 @@ module decisionQueue {
   import acceptProposal as AP from "./accept-proposal"
   import skipItem as SK from "./skip-item"
   import applyToSource as AS from "./apply-to-source"
+  import ingestSlack as IS from "./ingest-slack"
 
   // =====================================================================
   // ワークフローの名前と失敗（検査の記録に使う）
@@ -44,7 +53,7 @@ module decisionQueue {
 
   type Workflow =
     | ChooseActionWf | SnoozeItemWf | AnswerConfirmationWf | UndoWf | FinalizeWf | WakeWf | ReconnectWf
-    | IngestLinearWf | IngestHermesWf | ProposeWf | RemakeWf | AcceptProposalWf | SkipWf | ApplyWf
+    | IngestLinearWf | IngestHermesWf | ProposeWf | RemakeWf | AcceptProposalWf | SkipWf | ApplyWf | IngestSlackWf
 
   type WorkflowError =
     | ChooseActionFailed(CA::ChooseActionError)
@@ -60,6 +69,7 @@ module decisionQueue {
     | AcceptFailed(AP::AcceptProposalError)
     | SkipFailed(SK::SkipItemError)
     | ApplyFailed(AS::ApplyToSourceError)
+    | IngestSlackFailed(IS::IngestSlackError)
 
   pure def mapErr(r: Result[Saved, e], f: e => WorkflowError): Result[Saved, WorkflowError] =
     match r {
@@ -74,17 +84,18 @@ module decisionQueue {
   /// Claude Code の許可の要求。破壊的変更（DROP TABLE 1 件）を含む
   pure val PERMISSION: Item = {
     id: "cc-migrate", source: ClaudeCode, kind: Permission, destructive: true,
-    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked,
   }
-  /// Slack のスレッド。下書きがある
+  /// Slack のスレッド（会話 C0EXAMPLE1-t1 の、ts 1 のメッセージ）。下書きがある
   pure val THREAD: Item = {
     id: "sl-release", source: Slack, kind: Thread, destructive: false,
-    draft: DraftText("draft-a"), questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
+    draft: DraftText("draft-a"), questions: [], answers: Map(), sourceRef: SlackThread({ conversation: "C0EXAMPLE1-t1", latest: 1 }),
+    skipped: false, reaction: NoReactionPicked,
   }
   /// Gmail の束ねたお知らせ。まとめてアーカイブするだけ（スヌーズできない）
   pure val BUNDLE: Item = {
     id: "gm-billing", source: Gmail, kind: Bundle, destructive: false,
-    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked,
   }
 
   /// Hermes の待ち。hm-db（セッション s2 の質問。選択肢の質問2つと自由に書く質問1つ）は検査の最初からキューにある
@@ -117,8 +128,26 @@ module decisionQueue {
   pure def pageOf(fromSeq: int, toSeq: int): List[IL::LinearNotification] =
     LINEAR_NOTIFICATIONS.select(n => n.seq >= fromSeq and n.seq <= toSeq)
 
+  /// Slack の会話（スレッドと DM）。ts は会話をまたいで 1 から増える。他の人の投稿は ts が SLACK_MAX_TS まで
+  pure val SLACK_THREAD: str = "C0EXAMPLE1-t1"
+  pure val SLACK_DM: str = "D0EXAMPLE1"
+  pure val SLACK_CONVERSATIONS: Set[str] = Set(SLACK_THREAD, SLACK_DM)
+  pure val SLACK_MAX_TS: int = 6
+  /// 腐敗防止層が作る項目の ID（会話と、項目を始めたメッセージの ts から。sl-<会話>-<ts>）
+  pure val SLACK_ITEM_IDS: (str, int) -> ItemId = Map(
+    (SLACK_THREAD, 1) -> "sl-release", (SLACK_THREAD, 2) -> "sl-t1-2", (SLACK_THREAD, 3) -> "sl-t1-3",
+    (SLACK_THREAD, 4) -> "sl-t1-4", (SLACK_THREAD, 5) -> "sl-t1-5", (SLACK_THREAD, 6) -> "sl-t1-6",
+    (SLACK_DM, 1) -> "sl-dm-1", (SLACK_DM, 2) -> "sl-dm-2", (SLACK_DM, 3) -> "sl-dm-3",
+    (SLACK_DM, 4) -> "sl-dm-4", (SLACK_DM, 5) -> "sl-dm-5", (SLACK_DM, 6) -> "sl-dm-6",
+  )
+  pure def slackMessage(conversation: str, ts: int): IS::SlackMessage =
+    { conversation: conversation, ts: ts, itemId: SLACK_ITEM_IDS.get((conversation, ts)) }
+  /// 検査の途中で取り込みうる Slack の項目（sl-release は THREAD として最初からキューにある）
+  pure val SLACK_ITEMS: List[Item] =
+    SLACK_ITEM_IDS.keys().fold([], (acc, k) => if (SLACK_ITEM_IDS.get(k) == "sl-release") acc else acc.append(IS::toItem(slackMessage(k._1, k._2))))
+
   pure val ALL_ITEMS: List[Item] = [PERMISSION, THREAD, CLARIFY, BUNDLE]
-  pure val CATALOG: List[Item] = ALL_ITEMS.concat([LN_214, LN_215, APPROVAL, TURN, STOP])
+  pure val CATALOG: List[Item] = ALL_ITEMS.concat([LN_214, LN_215, APPROVAL, TURN, STOP]).concat(SLACK_ITEMS)
   pure val ITEM_IDS: Set[ItemId] = CATALOG.foldl(Set("ln-216"), (ids, element) => ids.union(Set(element.id)))
 
   pure def sampleItem(id: ItemId): Item =
@@ -140,8 +169,10 @@ module decisionQueue {
   pure val ANSWERS_FULL: Content = AgentAnswers(Map(0 -> "choice-1", 1 -> "choice-2"))
   pure val CONTENTS: Set[Content] = Set(
     NoContent, ReplyBody("ai-reply"), ReplyBody("  "), Instruction("go-on"), Instruction(""),
-    ANSWERS_FULL, AgentAnswers(Map(0 -> "choice-1")),
+    ANSWERS_FULL, AgentAnswers(Map(0 -> "choice-1")), Reaction("eyes"), Reaction("party_parrot"),
   )
+  /// 選びうるリアクション（検査の候補）。party_parrot は選べるリアクションの集合にない
+  pure val REACTION_PICKS: Set[str] = Set("eyes", "+1", "party_parrot")
   /// Claude が付けうる説明（検査の候補）。理由だけ、または理由と Linear でやること
   pure val NOTE: ProposalNote = { rationale: "why", linearTodo: NoLinearTodo }
   pure val LINEAR_NOTE: ProposalNote = { rationale: "why", linearTodo: LinearSteps({ comment: "comment-draft", state: "In Review" }) }
@@ -174,6 +205,7 @@ module decisionQueue {
     resolvedWaits: Set(),
     proposals: Map(),
     linearCursor: 0,
+    slackCovered: Map(SLACK_THREAD -> 1),
     log: [],
     sources: Map(GitHub -> Connected, Gmail -> Connected, Slack -> Connected, Linear -> NeedsReauth, ClaudeCode -> Connected, Hermes -> Connected),
     settings: { confirm: Map(AgentCategory -> false, HousekeepingCategory -> false), grace: 10, model: DEFAULT_MODEL },
@@ -187,6 +219,12 @@ module decisionQueue {
   type Effect = { itemId: ItemId, entryId: EntryId, key: int }
   /// kuvert が外部へ送った1回（どのソースへ、送ったときに kuvert がその待ちを解消済みと知っていたか）
   type SendCall = { entryId: EntryId, source: Source, resolvedAtSend: bool }
+  /// Slack の会話の投稿。mine は自分の投稿（kuvert から送ったものは entryId が記録 ID、手で書いたものは -1）
+  type SlackPost = { conversation: str, ts: int, mine: bool, entryId: EntryId, text: str }
+  /// 自分が付けたリアクション（会話、付けたメッセージの ts、絵文字）。Slack は同じものを2つ付けない（already_reacted）
+  type SlackReactionMark = { conversation: str, target: int, name: str }
+  /// kuvert が Slack を呼んだ1回（どの記録の、どの操作か、送ると決めたときに解消済みと知っていたか）
+  type SlackCall = { entryId: EntryId, source: Source, kind: ActionKind, resolvedAtSend: bool }
   type World = {
     // Linear に出た通知の数（番号 1 から）
     linearPublished: int,
@@ -197,10 +235,49 @@ module decisionQueue {
     // prompt.submit で受け付けた input_id
     admitted: Set[int],
     sendCalls: List[SendCall],
+    // Slack: 最後の ts、会話の投稿、自分のリアクション、消えた会話、時間切れで行方の決まっていない送信、kuvert の呼び出し
+    slackTs: int,
+    slackPosts: List[SlackPost],
+    slackReactions: Set[SlackReactionMark],
+    slackGone: Set[str],
+    slackLimbo: List[AS::SlackRequest],
+    slackCalls: List[SlackCall],
   }
   pure val INITIAL_WORLD: World = {
     linearPublished: 0, hermesRaised: Set("hm-db"), hermesOpen: Set("hm-db"), effects: [], admitted: Set(), sendCalls: [],
+    slackTs: 1, slackPosts: [{ conversation: SLACK_THREAD, ts: 1, mine: false, entryId: -1, text: "" }],
+    slackReactions: Set(), slackGone: Set(), slackLimbo: [], slackCalls: [],
   }
+
+  /// Slack への送信の様子 = 届いて応答もある OR 送れなかった（429・送る前の失敗）OR 届いたが応答が届かない
+  ///   OR 時間切れ（届くかは後で決まる）OR 認証が切れていた OR 送る前に落ちた OR 届いた後、記録の前に落ちた
+  type SlackMode = SlackUp | SlackRefused | SlackLost | SlackTimeout | SlackAuthRevoked | SlackCrashBeforePost | SlackCrashAfterPost
+
+  /// Slack に投稿・リアクションが届く（腐敗防止層の向こうで起きること）
+  pure def slackLands(w: World, request: AS::SlackRequest): World =
+    match request.reply {
+      | PostReply(text) => {
+          ...w,
+          slackTs: w.slackTs + 1,
+          slackPosts: w.slackPosts.append({ conversation: request.target.conversation, ts: w.slackTs + 1, mine: true, entryId: request.entryId, text: text }),
+        }
+      | AddReaction(name) => { ...w, slackReactions: w.slackReactions.union(Set({ conversation: request.target.conversation, target: request.target.latest, name: name })) }
+    }
+
+  /// Slack に、この依頼の投稿・リアクションがあるか（確かめる FindMyPost が見つけるもの）
+  pure def slackHas(w: World, request: AS::SlackRequest): bool =
+    match request.reply {
+      | PostReply(_) => w.slackPosts.select(p => p.entryId == request.entryId).length() > 0
+      | AddReaction(name) => w.slackReactions.contains({ conversation: request.target.conversation, target: request.target.latest, name: name })
+    }
+
+  /// 会話で、自分がいちばん最後に答えた ts（手で書いた投稿も kuvert の投稿も。なければ 0）
+  pure def myLatestAnswer(w: World, conversation: str): int =
+    w.slackPosts.foldl(0, (latest, p) => if (p.mine and p.conversation == conversation and p.ts > latest) p.ts else latest)
+
+  /// 会話の、他の人の投稿で、まだ見えるもの（消えた会話のものは見えない）
+  pure def visibleOthersPosts(w: World): Set[SlackPost] =
+    w.slackPosts.foldl(Set(), (ps, p) => if (not(p.mine) and not(w.slackGone.contains(p.conversation))) ps.union(Set(p)) else ps)
 
   /// ゲートウェイの様子 = つながる OR つながらない OR 受け付けたが応答が届かない（時間切れ）
   type GatewayMode = GatewayUp | GatewayDown | ResponseLost
@@ -246,6 +323,8 @@ module decisionQueue {
   var world: World
   /// Hermes に送って、まだ記録していない返事（処理の途中。DB にはない。空か1つ）
   var inFlight: List[{ request: AS::ReplyRequest, answer: AS::HermesAnswer }]
+  /// Slack に送ると決めて、送る前の記録を保存した依頼（処理の途中。DB にはない。空か1つ）。resolvedAtDecision は検査の記録
+  var slackInFlight: List[{ request: AS::SlackRequest, resolvedAtDecision: bool }]
 
   // 検査のための記録（実装にはない）: 直前の遷移、遷移の前の状態、記録を作ったときの設定、確定・取り消しの履歴、
   // 知っている項目、送れなかったことのある記録、送信と記録の間で落ちた記録、直前の遷移の補足
@@ -253,6 +332,7 @@ module decisionQueue {
   type Note =
     | NoNote | LinearPageOverlapped | TurnSuperseded
     | NothingSentNote | AlreadyHandledNote | NotSentResolvedNote | ReplyRecorded(AS::HermesAnswer)
+    | SlackUpdatedNote | SlackWriteAheadNote | SlackCheckedNote(AS::SlackCheck) | SlackRecorded(AS::SlackAnswer)
   type Checks = {
     settingsAtChoice: EntryId -> Settings,
     everFinalized: Set[EntryId],
@@ -261,6 +341,12 @@ module decisionQueue {
     known: Set[ItemId],
     everSendFailed: Set[EntryId],
     crashedEntries: Set[EntryId],
+    // Slack: 会話ごとに、どれかの項目が見た最新のメッセージの ts。提案を作ったときに項目が見ていた ts。
+    // 解消にしたときに項目が見ていたもの。「届いたか分からない」になったことのある記録
+    slackSeen: str -> int,
+    proposedOn: ItemId -> int,
+    slackResolvedSeen: ItemId -> SlackThreadRef,
+    everUnconfirmed: Set[EntryId],
   }
   var lastRun: LastRun
   var note: Note
@@ -276,6 +362,7 @@ module decisionQueue {
     now' = 0,
     world' = INITIAL_WORLD,
     inFlight' = [],
+    slackInFlight' = [],
     lastRun' = NotRunYet,
     note' = NoNote,
     dbBefore' = INITIAL_DB,
@@ -283,6 +370,7 @@ module decisionQueue {
     checks' = {
       settingsAtChoice: Map(), everFinalized: Set(), everUndone: Set(), undoneAt: Map(),
       known: idsOf(ALL_ITEMS), everSendFailed: Set(), crashedEntries: Set(),
+      slackSeen: Map(SLACK_THREAD -> 1), proposedOn: Map(), slackResolvedSeen: Map(), everUnconfirmed: Set(),
     },
   }
 
@@ -311,8 +399,47 @@ module decisionQueue {
     }
   }
 
+  /// Slack の項目が見ている会話の参照（Slack の項目でなければ空）
+  pure def slackRefs(target: Item): Set[SlackThreadRef] =
+    match target.sourceRef {
+      | SlackThread(r) => Set(r)
+      | HermesSession(_) => Set()
+      | OtherRef => Set()
+    }
+
+  /// 項目が見ていた Slack の会話の参照（キュー・スヌーズ中・猶予中の項目、なければ監査ログの記録から）
+  pure def slackRefOf(d: Db, id: ItemId): Set[SlackThreadRef] = {
+    val fromItems = IH::itemsInPlay(d).foldl(Set(), (refs, element) => if (element.id == id) refs.union(slackRefs(element)) else refs)
+    val fromLog = d.log.foldl(Set(), (refs, entry) => if (entry.itemId == id) match entry.sourceRef {
+      | SlackThread(r) => refs.union(Set(r))
+      | HermesSession(_) => refs
+      | OtherRef => refs
+    } else refs)
+    if (fromItems != Set()) fromItems else fromLog
+  }
+
+  pure def updateSlackChecks(c: Checks, oldDb: Db, newDb: Db): Checks = {
+    val seen = IH::itemsInPlay(newDb).foldl(c.slackSeen, (m, element) => slackRefs(element).fold(m, (m2, r) =>
+      if (m2.keys().contains(r.conversation) and m2.get(r.conversation) >= r.latest) m2 else m2.put(r.conversation, r.latest)))
+    val proposed = newDb.proposals.keys().fold(c.proposedOn, (m, id) => match newDb.proposals.get(id) {
+      | Proposed(p) => if (proposalOf(oldDb, id) == Proposed(p)) m
+          else newDb.queue.select(element => element.id == id).foldl(m, (m2, element) => slackRefs(element).fold(m2, (m3, r) => m3.put(id, r.latest)))
+      | _ => m
+    })
+    val resolvedNow = newDb.resolvedWaits.exclude(oldDb.resolvedWaits)
+    {
+      ...c,
+      slackSeen: seen,
+      proposedOn: proposed,
+      slackResolvedSeen: resolvedNow.fold(c.slackResolvedSeen, (m, id) => slackRefOf(oldDb, id).fold(m, (m2, r) => m2.put(id, r))),
+      everUnconfirmed: c.everUnconfirmed.union(newDb.log.foldl(Set(), (ids, entry) => if (entry.reflection == Unconfirmed) ids.union(Set(entry.id)) else ids)),
+    }
+  }
+
   /// 1回のワークフローの実行。成功なら状態とイベントをまとめて保存する。失敗なら何も保存しない
-  action commit(name: Workflow, result: Result[Saved, WorkflowError], n: Note, nextInFlight: List[{ request: AS::ReplyRequest, answer: AS::HermesAnswer }]): bool = {
+  action commitAll(name: Workflow, result: Result[Saved, WorkflowError], n: Note,
+                   nextInFlight: List[{ request: AS::ReplyRequest, answer: AS::HermesAnswer }],
+                   nextSlackInFlight: List[{ request: AS::SlackRequest, resolvedAtDecision: bool }]): bool = {
     val newDb = match result {
       | Ok(saved) => saved.db
       | Err(_) => db
@@ -327,6 +454,7 @@ module decisionQueue {
       now' = now,
       world' = world,
       inFlight' = nextInFlight,
+      slackInFlight' = nextSlackInFlight,
       dbBefore' = db,
       outboxBefore' = outbox,
       lastRun' = match result {
@@ -334,9 +462,12 @@ module decisionQueue {
         | Err(error) => Rejected(error)
       },
       note' = n,
-      checks' = updateChecks(checks, newDb, db.settings, now),
+      checks' = updateSlackChecks(updateChecks(checks, newDb, db.settings, now), db, newDb),
     }
   }
+
+  action commit(name: Workflow, result: Result[Saved, WorkflowError], n: Note, nextInFlight: List[{ request: AS::ReplyRequest, answer: AS::HermesAnswer }]): bool =
+    commitAll(name, result, n, nextInFlight, slackInFlight)
 
   action record(name: Workflow, result: Result[Saved, WorkflowError]): bool = commit(name, result, NoNote, inFlight)
 
@@ -391,6 +522,19 @@ module decisionQueue {
   action runSkip(id: ItemId): bool =
     record(SkipWf, mapErr(SK::skipItem(db, id), e => SkipFailed(e)))
 
+  /// 取り込む・Slack。キュー・スヌーズ中の項目を新しいメッセージで更新したら補足に残す
+  action runIngestSlack(signal: IS::SlackSignal): bool = {
+    val updated = match signal {
+      | MessageSeen(m) => and {
+          db.sources.get(Slack) == Connected,
+          m.ts > IS::coveredUpTo(db, m.conversation),
+          IS::waitingItemsFor(db, m.conversation).length() > 0,
+        }
+      | _ => false
+    }
+    commit(IngestSlackWf, mapErr(IS::ingestSlack(db, signal), e => IngestSlackFailed(e)), if (updated) SlackUpdatedNote else NoNote, inFlight)
+  }
+
   pure def sourceOfEntry(log: List[LogEntry], id: EntryId): Source =
     log.foldl(GitHub, (found, entry) => if (entry.id == id) entry.source else found)
 
@@ -403,6 +547,7 @@ module decisionQueue {
       now' = now,
       world' = received.world,
       inFlight' = [{ request: request, answer: received.answer }],
+      slackInFlight' = slackInFlight,
       dbBefore' = db,
       outboxBefore' = outbox,
       lastRun' = ExternalCall,
@@ -415,6 +560,7 @@ module decisionQueue {
   /// 送るものがない・もう済んでいる・解消済みなら、ここで終わる（解消済みは「答えられなかった」を保存する）
   action replySend(entryId: EntryId, mode: GatewayMode): bool = all {
     inFlight == [],
+    slackInFlight == [],
     match AS::decideReply(db, entryId) {
       | Err(error) => commit(ApplyWf, Err(ApplyFailed(error)), NoNote, inFlight)
       | Ok(decision) => match decision {
@@ -422,6 +568,65 @@ module decisionQueue {
         | AlreadyHandled => commit(ApplyWf, Ok({ db: db, events: [] }), AlreadyHandledNote, inFlight)
         | SkipResolved(saved) => commit(ApplyWf, Ok(saved), NotSentResolvedNote, inFlight)
         | MustSend(request) => sendToHermes(request, mode)
+        | SlackCheckFirst(request) => slackCheck(request)
+        | SlackSendNow(r) =>
+          commitAll(ApplyWf, Ok(r.saved), SlackWriteAheadNote, inFlight,
+            [{ request: r.request, resolvedAtDecision: db.resolvedWaits.contains(r.request.itemId) }])
+      }
+    },
+  }
+
+  /// Slack を読んで確かめる（FindMyPost は読むだけ）。結果を記録する（1つのトランザクション）。
+  /// 前提: その記録の、時間切れになった送信の行方が決まっている
+  action slackCheck(request: AS::SlackRequest): bool = {
+    val found = if (slackHas(world, request)) AS::FoundMine else AS::NotFoundMine
+    all {
+      world.slackLimbo.select(r => r.entryId == request.entryId).length() == 0,
+      commit(ApplyWf, Ok(AS::recordSlackCheck(db, request, found)), SlackCheckedNote(found), inFlight),
+    }
+  }
+
+  pure def kindOfEntry(log: List[LogEntry], id: EntryId): ActionKind =
+    log.foldl(MarkDone, (found, entry) => if (entry.id == id) match entry.operation {
+      | Act(a) => a.kind
+      | SnoozeUntil(_) => found
+    } else found)
+
+  /// Slack に送り（chat.postMessage・reactions.add。トランザクションの外）、結果を記録する（1つのトランザクション）。
+  /// 落ちる様子では、送った結果は記録されない（送る前の記録「届いたか分からない」が残る）
+  action slackPost(mode: SlackMode): bool = all {
+    slackInFlight.length() == 1,
+    inFlight == [],
+    {
+      val request = slackInFlight[0].request
+      val gone = world.slackGone.contains(request.target.conversation)
+      val call = { entryId: request.entryId, source: sourceOfEntry(db.log, request.entryId), kind: kindOfEntry(db.log, request.entryId), resolvedAtSend: slackInFlight[0].resolvedAtDecision }
+      val called = { ...world, slackCalls: world.slackCalls.append(call) }
+      // 送った後の世界と、Slack の答え（落ちたときは記録しない）
+      val outcome: { world: World, answer: AS::SlackAnswer, recorded: bool } = match mode {
+        | SlackUp => if (gone) { world: called, answer: AS::SlackTargetGone, recorded: true } else { world: slackLands(called, request), answer: AS::SlackPosted, recorded: true }
+        | SlackRefused => { world: called, answer: AS::SlackNotPosted, recorded: true }
+        | SlackLost => if (gone) { world: called, answer: AS::SlackTargetGone, recorded: true } else { world: slackLands(called, request), answer: AS::SlackOutcomeUnknown, recorded: true }
+        | SlackTimeout => { world: { ...called, slackLimbo: called.slackLimbo.append(request) }, answer: AS::SlackOutcomeUnknown, recorded: true }
+        | SlackAuthRevoked => { world: called, answer: AS::SlackAuthRejected, recorded: true }
+        | SlackCrashBeforePost => { world: world, answer: AS::SlackOutcomeUnknown, recorded: false }
+        | SlackCrashAfterPost => { world: if (gone) called else slackLands(called, request), answer: AS::SlackOutcomeUnknown, recorded: false }
+      }
+      val saved = AS::recordSlackReply(db, request, outcome.answer)
+      val newDb = if (outcome.recorded) saved.db else db
+      all {
+        db' = newDb,
+        outbox' = outbox,
+        now' = now,
+        world' = outcome.world,
+        inFlight' = inFlight,
+        slackInFlight' = [],
+        dbBefore' = db,
+        outboxBefore' = outbox,
+        lastRun' = if (outcome.recorded) Ran(ApplyWf) else Crashed,
+        note' = if (outcome.recorded) SlackRecorded(outcome.answer) else NoNote,
+        checks' = if (outcome.recorded) updateSlackChecks(updateChecks(checks, newDb, db.settings, now), db, newDb)
+                  else { ...checks, crashedEntries: checks.crashedEntries.union(Set(request.entryId)) },
       }
     },
   }
@@ -440,6 +645,7 @@ module decisionQueue {
     now' = now,
     world' = world,
     inFlight' = [],
+    slackInFlight' = slackInFlight,
     dbBefore' = db,
     outboxBefore' = outbox,
     lastRun' = Crashed,
@@ -457,6 +663,7 @@ module decisionQueue {
     now' = newNow,
     world' = newWorld,
     inFlight' = inFlight,
+    slackInFlight' = slackInFlight,
     dbBefore' = db,
     outboxBefore' = outbox,
     lastRun' = WorldChanged,
@@ -509,6 +716,57 @@ module decisionQueue {
   action terminalAnswers(id: ItemId): bool = all {
     world.hermesOpen.contains(id),
     changeWorld(db, now, { ...world, hermesOpen: world.hermesOpen.exclude(Set(id)) }),
+  }
+
+  /// 利用者がリアクションを選ぶ（キューにあり、リアクションを選べる項目だけ）
+  action pickReaction(id: ItemId, name: str): bool = all {
+    db.queue.select(element => element.id == id and actionsFor(element.kind).contains(React)).length() > 0,
+    changeWorld({ ...db, queue: updateItem(db.queue, id, element => { ...element, reaction: ReactionPicked(name) }) }, now, world),
+  }
+
+  /// Slack で他の人が投稿する（スレッドか DM。ts は次の番号）
+  action slackOthersPost(conversation: str): bool = all {
+    world.slackTs < SLACK_MAX_TS,
+    not(world.slackGone.contains(conversation)),
+    changeWorld(db, now, {
+      ...world,
+      slackTs: world.slackTs + 1,
+      slackPosts: world.slackPosts.append({ conversation: conversation, ts: world.slackTs + 1, mine: false, entryId: -1, text: "" }),
+    }),
+  }
+
+  /// 自分が Slack で直接答える（kuvert を通さない返信。リアクションも同じ扱い）
+  action slackIAnswer(conversation: str): bool = all {
+    world.slackTs < SLACK_MAX_TS + 3,
+    not(world.slackGone.contains(conversation)),
+    world.slackPosts.select(p => not(p.mine) and p.conversation == conversation).length() > 0,
+    changeWorld(db, now, {
+      ...world,
+      slackTs: world.slackTs + 1,
+      slackPosts: world.slackPosts.append({ conversation: conversation, ts: world.slackTs + 1, mine: true, entryId: -1, text: "by-hand" }),
+    }),
+  }
+
+  /// 会話のメッセージ・スレッドが消える（削除、アーカイブ）
+  action slackDeleted(conversation: str): bool = all {
+    not(world.slackGone.contains(conversation)),
+    changeWorld(db, now, { ...world, slackGone: world.slackGone.union(Set(conversation)) }),
+  }
+
+  /// 時間切れになった送信の行方が決まる（届く、または届かずに終わる）
+  action slackTimeoutSettles(lands: bool): bool = all {
+    world.slackLimbo.length() > 0,
+    {
+      val request = world.slackLimbo[0]
+      val rest = { ...world, slackLimbo: world.slackLimbo.slice(1, world.slackLimbo.length()) }
+      changeWorld(db, now, if (lands and not(world.slackGone.contains(request.target.conversation))) slackLands(rest, request) else rest)
+    },
+  }
+
+  /// 定期の読み取りが届けうる「自分が答えた」（自分の投稿の ts のどれか。古いものも。消えた会話は十分大きい ts）
+  pure def answerMarks(w: World, conversation: str): Set[int] = {
+    val mine = w.slackPosts.foldl(Set(), (ts, p) => if (p.mine and p.conversation == conversation) ts.union(Set(p.ts)) else ts)
+    if (w.slackGone.contains(conversation)) mine.union(Set(100)) else mine
   }
 
   pure def finalizedEntryIds(events: List[QueueEvent]): Set[EntryId] =
@@ -640,8 +898,86 @@ module decisionQueue {
     crashAfterSend,
   }
 
-  // Hermes の流れと返事の組は、深い流れに届きやすいよう2回ずつ並べた（重みが2倍になる）
-  action step = any { queueStep, intakeStep, proposalStep, hermesPathStep, hermesPathStep, replyStep, replyStep }
+  /// Slack の取り込み（知らせは世界にあるメッセージ・答えから。何度でも、古いものも）と、その外の世界の変化
+  action slackIntakeStep = any {
+    { nondet p = visibleOthersPosts(world).oneOf()
+      runIngestSlack(IS::MessageSeen(slackMessage(p.conversation, p.ts))) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      nondet upTo = answerMarks(world, conversation).oneOf()
+      runIngestSlack(IS::WaitAnswered({ conversation: conversation, upTo: upTo })) },
+    { nondet signal = Set(IS::PollAuthFailed, IS::PollRateLimited, IS::PollUnreachable).oneOf()
+      runIngestSlack(signal) },
+    all { db.sources.get(Slack) == NeedsReauth, runReconnect(Slack, RS::ReauthSucceeded) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      slackOthersPost(conversation) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      slackIAnswer(conversation) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      slackDeleted(conversation) },
+  }
+
+  /// Slack の項目を片付けて送る流れ（上の組と同じ遷移を、Slack の項目に絞ったもの）
+  action slackPathStep = any {
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      slackOthersPost(conversation) },
+    { nondet p = visibleOthersPosts(world).filter(p => p.ts > IS::coveredUpTo(db, p.conversation)).oneOf()
+      runIngestSlack(IS::MessageSeen(slackMessage(p.conversation, p.ts))) },
+    { nondet id = idsOf(db.queue).filter(id => sampleItem(id).source == Slack).oneOf()
+      nondet name = REACTION_PICKS.oneOf()
+      pickReaction(id, name) },
+    { nondet id = idsOf(db.queue).filter(id => sampleItem(id).source == Slack).oneOf()
+      editDraft(id, "draft-b") },
+    { nondet id = idsOf(db.queue).filter(id => sampleItem(id).source == Slack).oneOf()
+      nondet kind = Set(SendReply, React, MarkDone).oneOf()
+      runChooseAction(id, kind) },
+    { nondet id = idsOf(db.queue).filter(id => sampleItem(id).source == Slack and proposalOf(db, id) == NoProposal).oneOf()
+      nondet answer = goodSuggestions(sampleItem(id)).oneOf()
+      runPropose(id, answer) },
+    { nondet id = idsOf(db.queue).filter(id => sampleItem(id).source == Slack).oneOf()
+      runAccept(id) },
+    runAnswerConfirmation(AC::Proceed),
+    advanceToGraceEnd,
+    runFinalize,
+    { nondet entryId = unsettledSlackEntries.oneOf()
+      replySend(entryId, GatewayUp) },
+    // 送る: 届く（よくある場合）と、どの様子でも
+    slackPost(SlackUp),
+    { nondet mode = Set(SlackUp, SlackRefused, SlackLost, SlackTimeout, SlackAuthRevoked, SlackCrashBeforePost, SlackCrashAfterPost).oneOf()
+      slackPost(mode) },
+    { nondet lands = Set(true, false).oneOf()
+      slackTimeoutSettles(lands) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      slackDeleted(conversation) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      slackIAnswer(conversation) },
+    { nondet conversation = SLACK_CONVERSATIONS.oneOf()
+      nondet upTo = answerMarks(world, conversation).oneOf()
+      runIngestSlack(IS::WaitAnswered({ conversation: conversation, upTo: upTo })) },
+  }
+
+  /// Slack への送信（上の組と同じ遷移を、確定した Slack の記録に絞ったもの）: ActionFinalized が何度でも届く・送り直す、
+  /// どの様子でも送る（応答が届かない・記録の前に落ちる、を多めに）、時間切れの行方が決まる
+  action slackSendStep = any {
+    advanceToGraceEnd,
+    runFinalize,
+    { nondet entryId = unsettledSlackEntries.oneOf()
+      replySend(entryId, GatewayUp) },
+    { nondet entryId = finalizedEntryIds(outbox).filter(id => sourceOfEntry(db.log, id) == Slack).oneOf()
+      replySend(entryId, GatewayUp) },
+    slackPost(SlackUp),
+    slackPost(SlackLost),
+    slackPost(SlackCrashAfterPost),
+    { nondet mode = Set(SlackRefused, SlackTimeout, SlackAuthRevoked, SlackCrashBeforePost).oneOf()
+      slackPost(mode) },
+    { nondet lands = Set(true, false).oneOf()
+      slackTimeoutSettles(lands) },
+  }
+
+  // Hermes の流れと返事の組は、深い流れに届きやすいよう2回ずつ並べた（重みが2倍になる）。
+  // Slack の組（3 回目）は、合意済みの組の重みを下げないよう、別の枝にした（合意済みの7つの組と Slack の組を 7:3）
+  action agreedStep = any { queueStep, intakeStep, proposalStep, hermesPathStep, hermesPathStep, replyStep, replyStep }
+  action slackStep = any { slackIntakeStep, slackPathStep, slackPathStep, slackSendStep, slackSendStep }
+  action step = any { agreedStep, agreedStep, agreedStep, agreedStep, agreedStep, agreedStep, agreedStep, slackStep, slackStep, slackStep }
 
   /// 時計が猶予の終わりまで進む（猶予中の操作があるときだけ）
   action advanceToGraceEnd: bool = {
@@ -651,6 +987,12 @@ module decisionQueue {
     }
     all { ends > now, changeWorld(db, ends, world) }
   }
+
+  /// Slack の確定した記録で、まだ「届いた」「答えられなかった」になっていないもの（送り直し・確かめの対象）
+  def unsettledSlackEntries: Set[EntryId] =
+    db.log.foldl(Set(), (ids, entry) =>
+      if (entry.source == Slack and entry.state == EntryFinalized and not(Set(Reflected, NotAnswerable).contains(entry.reflection)))
+        ids.union(Set(entry.id)) else ids)
 
   /// Hermes の確定した記録で、まだ「届いた」「答えられなかった」になっていないもの
   def unsettledHermesEntries: Set[EntryId] =
@@ -765,19 +1107,99 @@ module decisionQueue {
       | NoDialogNeeded => true
     })
 
-  /// 「届いた」は、Hermes が返事を受け付けた後にだけ記録する（受け付けられた返事のない記録は「届いた」にならない）
-  invariant reflectedOnlyAfterDelivery =
-    allEntries(db.log, entry => entry.reflection == Reflected implies world.effects.select(e => e.entryId == entry.id).length() > 0)
+  /// Slack に、この記録の投稿・リアクションが届いているか（Slack の記録だけ）
+  pure def slackDelivered(w: World, entry: LogEntry): bool =
+    entry.source == Slack and match entry.operation {
+      | Act(a) => match a.content {
+        | ReplyBody(_) => a.kind == SendReply and w.slackPosts.select(p => p.entryId == entry.id).length() > 0
+        | Reaction(name) => a.kind == React and match entry.sourceRef {
+          | SlackThread(r) => w.slackReactions.contains({ conversation: r.conversation, target: r.latest, name: name })
+          | HermesSession(_) => false
+          | OtherRef => false
+        }
+        | _ => false
+      }
+      | SnoozeUntil(_) => false
+    }
 
-  /// 外部へ送るのは Hermes への返事だけ。Linear にも、ほかのソースにも何も送らない
+  /// 「届いた」は、Hermes が返事を受け付けた後、または Slack に投稿・リアクションが届いた後にだけ記録する
+  invariant reflectedOnlyAfterDelivery =
+    allEntries(db.log, entry => entry.reflection == Reflected implies
+      (world.effects.select(e => e.entryId == entry.id).length() > 0 or slackDelivered(world, entry)))
+
+  /// Hermes のゲートウェイに送るのは、Hermes の項目の返事だけ（Linear にも、ほかのソースにも Hermes 経由で送らない）。
+  /// 名前は 2 回目のまま。Slack への送信は slackGetsOnlyRepliesAndReactions が見る
   invariant nothingIsSentExceptToHermes = world.sendCalls.select(c => c.source != Hermes).length() == 0
 
   /// Hermes への返事は、確定した記録1件につき高々1回届く（送り直しても、記録の前に落ちても二重にならない）
   invariant hermesGetsAtMostOneReplyPerEntry =
     world.effects.foldl(true, (ok, e) => ok and world.effects.select(x => x.entryId == e.entryId).length() == 1)
 
-  /// kuvert が解消を知っている Hermes の待ちには、返事を送らない
-  invariant noReplyToResolvedWait = world.sendCalls.select(c => c.resolvedAtSend).length() == 0
+  /// kuvert が解消を知っている待ち（Hermes 側・Slack 側で答え済み）には、返事を送らない
+  invariant noReplyToResolvedWait = and {
+    world.sendCalls.select(c => c.resolvedAtSend).length() == 0,
+    world.slackCalls.select(c => c.resolvedAtSend).length() == 0,
+  }
+
+  // --- Slack（3 回目） ---
+
+  /// Slack への投稿は、確定した記録1件につき高々1回（送り直しても、記録の前に落ちても、時間切れの後でも二重にならない）
+  invariant slackPostsAtMostOncePerEntry =
+    world.slackPosts.foldl(true, (ok, p) => ok and (p.entryId < 0 or world.slackPosts.select(x => x.entryId == p.entryId).length() == 1))
+
+  /// 監査ログの Slack の記録は、Slack で起きたことと食い違わない。「送れなかった」「答えられなかった」と記録した操作は
+  /// Slack に届いていない（届いていれば、確かめて「届いた」にする）
+  invariant slackRecordsMatchSlack =
+    allEntries(db.log, entry => (entry.source == Slack and Set(SendFailed, NotAnswerable).contains(entry.reflection))
+      implies not(slackDelivered(world, entry)))
+
+  /// Slack の会話ごとに、キュー・スヌーズ中・猶予中の項目は高々1つ。会話のカーソルは、どれかの項目が見たメッセージより
+  /// 先に進まない（項目にしていないメッセージを飛ばさない）
+  invariant slackMessagesNeverLostOrDoubled =
+    SLACK_CONVERSATIONS.forall(c => and {
+      IH::itemsInPlay(db).select(element => IS::isFor(element, c)).length() <= 1,
+      IS::coveredUpTo(db, c) <= (if (checks.slackSeen.keys().contains(c)) checks.slackSeen.get(c) else 0),
+    })
+
+  /// Slack の待ちを解消にするのは、項目が見た最新のメッセージに自分が Slack で答えた（または消えた）ときだけ
+  invariant slackResolvedOnlyWhenAnswered =
+    checks.slackResolvedSeen.keys().forall(id => {
+      val r = checks.slackResolvedSeen.get(id)
+      world.slackGone.contains(r.conversation) or myLatestAnswer(world, r.conversation) >= r.latest
+    })
+
+  /// リアクションは、選べるリアクションの集合の絵文字だけ（手で選んでも、AI の提案を承認しても）
+  invariant reactionsComeFromAllowedSet = and {
+    allEntries(db.log, entry => kindOf(entry.operation).contains(React) implies match contentOf(entry.operation) {
+      | Reaction(name) => SLACK_REACTIONS.contains(name)
+      | _ => false
+    }),
+    match db.awaiting {
+      | Showing(preview) => preview.kind == React implies match preview.content {
+        | Reaction(name) => SLACK_REACTIONS.contains(name)
+        | _ => false
+      }
+      | NoDialog => true
+    },
+  }
+
+  /// Slack の項目の提案と確認ダイアログは、項目が見ている最新のメッセージに向けたもの（新しいメッセージが来たら、
+  /// 古い提案は捨て、開いていた確認ダイアログは閉じる）
+  invariant slackDecisionsSeeLatestMessage = and {
+    db.queue.select(element => element.source == Slack).foldl(true, (ok, element) => ok and match proposalOf(db, element.id) {
+      | Proposed(_) => checks.proposedOn.keys().contains(element.id) and slackRefs(element).forall(r => checks.proposedOn.get(element.id) == r.latest)
+      | NoProposal => true
+      | ProposalFailed(_) => true
+    }),
+    match db.awaiting {
+      | Showing(preview) => db.queue.select(element => element.id == preview.item.id).foldl(true, (ok, element) => ok and element.sourceRef == preview.item.sourceRef)
+      | NoDialog => true
+    },
+  }
+
+  /// Slack に送るのは、Slack の項目への返信とリアクションだけ（完了・スヌーズでは何も送らない。既読にもしない）
+  invariant slackGetsOnlyRepliesAndReactions =
+    world.slackCalls.foldl(true, (ok, c) => ok and c.source == Slack and Set(SendReply, React).contains(c.kind))
 
   /// 解消された待ちは、キューにもスヌーズ中にも確認ダイアログにもない
   invariant resolvedWaitsLeaveTheQueue =
@@ -1024,6 +1446,68 @@ module decisionQueue {
   observation instructionDelivered =
     anyEntry(db.log, entry => kindOf(entry.operation).contains(SendInstruction) and entry.reflection == Reflected)
 
+  // --- Slack（3 回目） ---
+  /// Slack のメッセージが新しい項目になる
+  observation slackIngested = lastRun == Ran(IngestSlackWf) and db.queue.length() > dbBefore.queue.length()
+  /// 新しいメッセージで、キュー・スヌーズ中の項目を更新する（項目は増えない）
+  observation slackItemUpdated = note == SlackUpdatedNote
+  /// 更新で、開いていた確認ダイアログを閉じる
+  observation slackDialogClosedByNewMessage = note == SlackUpdatedNote and dbBefore.awaiting != NoDialog and db.awaiting == NoDialog
+  /// もう項目にしたメッセージ（読む範囲の重なり）を捨てる
+  observation slackDuplicateDropped = lastRun == Rejected(IngestSlackFailed(IS::AlreadyCovered))
+  /// 猶予中の項目の会話に新しいメッセージが来ても、今は変えない
+  observation slackBusyDeferred = lastRun == Rejected(IngestSlackFailed(IS::SlackItemBusy))
+  /// 確定・解消した会話に新しいメッセージが来て、新しい項目になる
+  observation slackReopenedAsNewItem = and {
+    lastRun == Ran(IngestSlackWf),
+    db.queue.length() > dbBefore.queue.length(),
+    db.queue.select(element => element.source == Slack).foldl(false, (found, element) =>
+      found or (element.id != "sl-release" and IS::isFor(element, SLACK_THREAD))),
+  }
+  /// 自分が Slack で答えた待ちを、キューから外す
+  observation slackAnsweredInSlack = lastRun == Ran(IngestSlackWf) and db.dismissed.size() > dbBefore.dismissed.size()
+  /// 答えた後に、また話しかけられている（解消にしない）
+  observation slackNewerMessageKeepsItem = lastRun == Rejected(IngestSlackFailed(IS::NewerMessageWaiting))
+  /// Slack の認証が切れていたら、再認証が必要にして読み取りを止める
+  observation slackLostAuth = and {
+    lastRun == Ran(IngestSlackWf),
+    db.sources.get(Slack) == NeedsReauth,
+    dbBefore.sources.get(Slack) == Connected,
+  }
+  observation rejectedSlackNotConnected = lastRun == Rejected(IngestSlackFailed(IS::SlackNotConnected))
+  observation slackRateLimited = lastRun == Rejected(IngestSlackFailed(IS::SlackRateLimited))
+  /// Slack に再接続する
+  observation slackReconnected = lastRun == Ran(ReconnectWf) and outbox.length() > 0 and outbox[outbox.length() - 1] == SourceReconnected(Slack)
+  /// リアクションを選ばずに、または選べない絵文字でリアクションしようとする
+  observation rejectedNoReaction = lastRun == Rejected(ChooseActionFailed(CA::NoReactionChosen))
+  observation rejectedReactionNotOffered = lastRun == Rejected(ChooseActionFailed(CA::ReactionNotOffered))
+  /// Slack に返信が届く（1回）
+  observation slackReplyDelivered =
+    anyEntry(db.log, entry => entry.source == Slack and kindOf(entry.operation).contains(SendReply) and entry.reflection == Reflected)
+  /// Slack にリアクションが届く
+  observation slackReactionDelivered =
+    anyEntry(db.log, entry => entry.source == Slack and kindOf(entry.operation).contains(React) and entry.reflection == Reflected)
+  /// AI の提案を承認した返信が Slack に届く
+  observation slackProposalDelivered =
+    anyEntry(db.log, entry => entry.source == Slack and entry.reflection == Reflected and isByProposal(entry.basis))
+  /// 届いたか分からない送信を、確かめて「届いた」にする（送り直さない）
+  observation slackCheckFoundPost = note == SlackCheckedNote(AS::FoundMine)
+  /// 確かめて見つからず「送れなかった」にし、送り直して届く
+  observation slackCheckedThenResent =
+    anyEntry(db.log, entry => entry.source == Slack and entry.reflection == Reflected and checks.everSendFailed.contains(entry.id) and checks.everUnconfirmed.contains(entry.id))
+  /// 送信と記録の間で落ちた後に、確かめて済ませる
+  observation slackCrashedThenSettled =
+    anyEntry(db.log, entry => entry.source == Slack and checks.crashedEntries.contains(entry.id) and Set(Reflected, NotAnswerable).contains(entry.reflection))
+  /// 猶予の間に Slack で答えた待ちには、送らない
+  observation slackNotSentBecauseAnswered = note == NotSentResolvedNote and dbBefore.log.select(e => e.source == Slack).length() > 0
+    and anyEntry(db.log, entry => entry.source == Slack and entry.reflection == NotAnswerable)
+  /// 行き先が消えていて、答えられない
+  observation slackTargetGone = note == SlackRecorded(AS::SlackTargetGone)
+  /// 送るときに認証が切れていた（再認証が必要にする）
+  observation slackSendLostAuth = note == SlackRecorded(AS::SlackAuthRejected)
+  /// Slack の項目の完了は、何も送らない
+  observation slackDoneSendsNothing = note == NothingSentNote and anyEntry(db.log, entry => entry.source == Slack and kindOf(entry.operation).contains(MarkDone) and entry.state == EntryFinalized)
+
   // =====================================================================
   // シナリオ（run）。同じ場合を単体テストにも書く
   // =====================================================================
@@ -1034,7 +1518,8 @@ module decisionQueue {
       | GraceRunning(p) => Set(p.operation)
     }
 
-  /// 返信は、プレビュー → 確認 → 猶予 → 確定の順に進み、確定で「操作が確定した」を1つ出す。Slack には何も送らない
+  /// 返信は、プレビュー → 確認 → 猶予 → 確定の順に進み、確定で「操作が確定した」を1つ出す。
+  /// Slack には、送る前の記録（届いたか分からない）を保存してから1回送る（3 回目で「Slack には何も送らない」から変えた）
   run replyGoesThroughPreviewGraceAndFinalizeTest =
     init
       .then(runChooseAction("sl-release", SendReply))
@@ -1062,7 +1547,13 @@ module decisionQueue {
         db.log[0].at == 0,
       })
       .then(replySend(0, GatewayUp))
-      .expect(and { note == NothingSentNote, world.sendCalls == [], db.log[0].reflection == NotReflected })
+      .expect(and { note == SlackWriteAheadNote, world.sendCalls == [], db.log[0].reflection == Unconfirmed, slackInFlight.length() == 1 })
+      .then(slackPost(SlackUp))
+      .expect(and {
+        db.log[0].reflection == Reflected,
+        world.slackPosts.select(p => p.entryId == 0) == [{ conversation: SLACK_THREAD, ts: 2, mine: true, entryId: 0, text: "draft-a" }],
+        world.slackCalls == [{ entryId: 0, source: Slack, kind: SendReply, resolvedAtSend: false }],
+      })
 
   /// 確認でやめたら、項目はキューに残り、何も記録しない
   run cancelKeepsItemInQueueTest =
@@ -1506,5 +1997,179 @@ module decisionQueue {
         db.log[0].reflection == NotAnswerable,
         db.resolvedWaits == Set("hm-approve"),
         world.effects == [],
+      })
+
+  // --- Slack（3 回目） ---
+
+  pure val DM2: Item = IS::toItem(slackMessage(SLACK_DM, 2))
+
+  /// DM のメッセージが1つの項目になり、同じメッセージの2回目は捨てる。次のメッセージは同じ項目を更新し、古いメッセージに
+  /// 向けた提案を捨て、開いていた確認ダイアログを閉じる
+  run slackDmBecomesOneItemThatUpdatesTest =
+    init
+      .then(slackOthersPost(SLACK_DM))
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_DM, 2))))
+      .expect(and { db.queue == ALL_ITEMS.append(DM2), outbox == [ItemIngested("sl-dm-2")], db.slackCovered.get(SLACK_DM) == 2 })
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_DM, 2))))
+      .expect(and { lastRun == Rejected(IngestSlackFailed(IS::AlreadyCovered)), db == dbBefore })
+      .then(runPropose("sl-dm-2", PA::ClaudeSuggests({ kind: SendReply, content: ReplyBody("ai-reply"), note: NOTE })))
+      .then(runAccept("sl-dm-2"))
+      .expect(db.awaiting != NoDialog)
+      .then(slackOthersPost(SLACK_DM))
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_DM, 3))))
+      .expect(and {
+        note == SlackUpdatedNote,
+        db.queue == ALL_ITEMS.append({ ...DM2, sourceRef: SlackThread({ conversation: SLACK_DM, latest: 3 }) }),
+        db.awaiting == NoDialog,
+        proposalOf(db, "sl-dm-2") == NoProposal,
+        outbox == [ItemIngested("sl-dm-2"), ItemIngested("sl-dm-2")],
+      })
+
+  /// 応答が届かなかった返信は、送り直す前に Slack を読んで確かめ、見つかったので送らずに「届いた」にする
+  run slackReplyIsPostedOnceWhenTheResponseIsLostTest =
+    init
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackLost))
+      .expect(and { db.log[0].reflection == Unconfirmed, world.slackPosts.select(p => p.entryId == 0).length() == 1 })
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == SlackCheckedNote(AS::FoundMine), db.log[0].reflection == Reflected, slackInFlight == [] })
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == AlreadyHandledNote, world.slackPosts.select(p => p.entryId == 0).length() == 1, world.slackCalls.length() == 1 })
+
+  /// 送信と記録の間で落ちても、送る前の記録が残っているので、確かめて「届いた」にする（2回目は送らない）
+  run slackCrashAfterPostIsCheckedNotResentTest =
+    init
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackCrashAfterPost))
+      .expect(and { lastRun == Crashed, db.log[0].reflection == Unconfirmed, slackInFlight == [] })
+      .then(replySend(0, GatewayUp))
+      .expect(and { db.log[0].reflection == Reflected, world.slackPosts.select(p => p.entryId == 0).length() == 1 })
+
+  /// 時間切れの送信が結局届かなかったら、確かめて「送れなかった」にし、次の送り直しで1回だけ届く
+  run slackTimeoutThatNeverLandsIsResentOnceTest =
+    init
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackTimeout))
+      .expect(and { db.log[0].reflection == Unconfirmed, world.slackLimbo.length() == 1 })
+      .then(slackTimeoutSettles(false))
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == SlackCheckedNote(AS::NotFoundMine), db.log[0].reflection == SendFailed })
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackUp))
+      .expect(and { db.log[0].reflection == Reflected, world.slackPosts.select(p => p.entryId == 0).length() == 1, world.slackCalls.length() == 2 })
+
+  /// 自分が Slack で答えたら、項目はキューから外れる。答えた後にまた話しかけられていたら外さない。解消した後の新しい
+  /// メッセージは、新しい項目になる
+  run slackAnsweredInSlackLeavesQueueTest =
+    init
+      .then(slackIAnswer(SLACK_THREAD))
+      .then(slackOthersPost(SLACK_THREAD))
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_THREAD, 3))))
+      .then(runIngestSlack(IS::WaitAnswered({ conversation: SLACK_THREAD, upTo: 2 })))
+      .expect(and { lastRun == Rejected(IngestSlackFailed(IS::NewerMessageWaiting)), db == dbBefore })
+      .then(slackIAnswer(SLACK_THREAD))
+      .then(runIngestSlack(IS::WaitAnswered({ conversation: SLACK_THREAD, upTo: 4 })))
+      .expect(and { db.queue == [PERMISSION, CLARIFY, BUNDLE], db.dismissed == Set("sl-release"), db.resolvedWaits == Set("sl-release") })
+      .then(slackOthersPost(SLACK_THREAD))
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_THREAD, 5))))
+      .expect(and {
+        db.queue == [PERMISSION, CLARIFY, BUNDLE, IS::toItem(slackMessage(SLACK_THREAD, 5))],
+        outbox == [ItemIngested("sl-release"), ItemIngested("sl-t1-5")],
+      })
+
+  /// 猶予の間に Slack で答えた待ちは、確定しても送らず「答えられなかった」にする
+  run slackAnsweredDuringGraceSendsNothingTest =
+    init
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(slackIAnswer(SLACK_THREAD))
+      .then(runIngestSlack(IS::WaitAnswered({ conversation: SLACK_THREAD, upTo: 2 })))
+      .expect(and { db.resolvedWaits == Set("sl-release"), db.dismissed == Set(), pendingOperation(db) == Set(Act({ kind: SendReply, content: ReplyBody("draft-a") })) })
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == NotSentResolvedNote, db.log[0].reflection == NotAnswerable, world.slackCalls == [] })
+
+  /// 猶予中の項目の会話に新しいメッセージが来ても、項目は変えない。確定の後の読み取りで、新しい項目になる。完了は Slack に何も送らない
+  run slackNewMessageDuringGraceTest =
+    init
+      .then(runChooseAction("sl-release", MarkDone))
+      .then(slackOthersPost(SLACK_THREAD))
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_THREAD, 2))))
+      .expect(and { lastRun == Rejected(IngestSlackFailed(IS::SlackItemBusy)), db == dbBefore })
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == NothingSentNote, world.slackCalls == [] })
+      .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_THREAD, 2))))
+      .expect(and { db.queue == [PERMISSION, CLARIFY, BUNDLE, IS::toItem(slackMessage(SLACK_THREAD, 2))], db.finalized == Set("sl-release") })
+
+  /// リアクションは、選んだ絵文字が選べる集合にあるときだけ。確認を通り、最新のメッセージに1回だけ付く
+  run slackReactionTest =
+    init
+      .then(runChooseAction("sl-release", React))
+      .expect(and { lastRun == Rejected(ChooseActionFailed(CA::NoReactionChosen)), db == dbBefore })
+      .then(pickReaction("sl-release", "party_parrot"))
+      .then(runChooseAction("sl-release", React))
+      .expect(lastRun == Rejected(ChooseActionFailed(CA::ReactionNotOffered)))
+      .then(pickReaction("sl-release", "eyes"))
+      .then(runChooseAction("sl-release", React))
+      .expect(match db.awaiting {
+        | Showing(preview) => preview.content == Reaction("eyes")
+        | NoDialog => false
+      })
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackCrashAfterPost))
+      .expect(and { db.log[0].reflection == Unconfirmed, world.slackReactions == Set({ conversation: SLACK_THREAD, target: 1, name: "eyes" }) })
+      .then(replySend(0, GatewayUp))
+      .expect(and { note == SlackCheckedNote(AS::FoundMine), db.log[0].reflection == Reflected })
+
+  /// トークンが無効になったら、読み取りを止めて再認証を待つ。送るときに無効なら「送れなかった」にして再認証が必要にする
+  run slackTokenRevokedTest =
+    init
+      .then(runIngestSlack(IS::PollAuthFailed))
+      .expect(db.sources.get(Slack) == NeedsReauth)
+      .then(runIngestSlack(IS::PollUnreachable))
+      .expect(lastRun == Rejected(IngestSlackFailed(IS::SlackNotConnected)))
+      .then(runReconnect(Slack, RS::ReauthSucceeded))
+      .expect(and { db.sources.get(Slack) == Connected, outbox == [SourceReconnected(Slack)] })
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackAuthRevoked))
+      .expect(and { db.log[0].reflection == SendFailed, db.sources.get(Slack) == NeedsReauth, world.slackPosts.length() == 1 })
+
+  /// スレッドが消えていたら、返信は「答えられなかった」になり、待ちを解消にする
+  run slackDeletedThreadTest =
+    init
+      .then(runChooseAction("sl-release", SendReply))
+      .then(runAnswerConfirmation(AC::Proceed))
+      .then(advanceClock(10))
+      .then(runFinalize)
+      .then(slackDeleted(SLACK_THREAD))
+      .then(replySend(0, GatewayUp))
+      .then(slackPost(SlackUp))
+      .expect(and {
+        note == SlackRecorded(AS::SlackTargetGone),
+        db.log[0].reflection == NotAnswerable,
+        db.resolvedWaits == Set("sl-release"),
+        world.slackPosts.length() == 1,
       })
 }

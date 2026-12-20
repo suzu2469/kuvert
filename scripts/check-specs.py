@@ -4,8 +4,11 @@ Usage (from any folder):  python scripts/check-specs.py
 Needs Node.js (npx). The last line is ALL CHECKS PASSED or SOME CHECKS FAILED (exit code 1).
 Each mutation edits a copy of docs/workflows in a temp folder, so the specs are never changed.
 A mutation is one (old, new) replacement, or a tuple of them applied together.
+The script also fails when a `run ...Test` scenario is not reported as passing (a vacuous or skipped
+scenario) or when an `observation` is reached by zero traces (the random runs never took that path).
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,9 +18,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPECS = os.path.join(ROOT, "docs", "workflows")
 QUINT = ["npx", "-y", "@informalsystems/quint@0.35.0"]
 RUN_ARGS = ["--max-steps=30", "--max-samples=20000"]
+# decision-queue.qnt: the Slack round added a branch that takes 3 of every 10 steps, so the agreed
+# rounds' paths get the same number of steps as before only with 45 steps per trace; 50000 samples keep
+# the rarest observations (a snooze that wakes, a Slack send checked and resent) well above zero.
+RUN_ARGS_BY_SPEC = {"decision-queue.qnt": ["--max-steps=45", "--max-samples=50000"]}
 # A broken invariant stops the run at its first violation, so a larger budget only costs time on the
 # rarest paths (a blank draft sent by hand is reached in about 0.2% of traces).
 MUTATION_ARGS = ["--max-steps=30", "--max-samples=100000"]
+# The Slack duplicate-post mutations need about 10000-20000 traces before their first violation (a crash
+# or a lost response after the post, then a resend), so decision-queue.qnt gets 200000 samples.
+MUTATION_ARGS_BY_SPEC = {"decision-queue.qnt": ["--max-steps=45", "--max-samples=200000"]}
 SHELL = os.name == "nt"  # npx is a .cmd on Windows
 
 FILES = [
@@ -25,7 +35,7 @@ FILES = [
     "undo-pending-action.qnt", "finalize-pending-action.qnt", "wake-snoozed-items.qnt",
     "reconnect-source.qnt", "ingest-linear.qnt", "ingest-hermes.qnt", "propose-action.qnt",
     "remake-proposal.qnt", "accept-proposal.qnt", "skip-item.qnt", "apply-to-source.qnt",
-    "decision-queue.qnt", "summarize-inflow.qnt",
+    "ingest-slack.qnt", "decision-queue.qnt", "summarize-inflow.qnt",
 ]
 
 
@@ -185,6 +195,60 @@ MUTATIONS = [
      "if (isBlank(text)) Err(BlankInstruction)",
      "if (text == \"\") Err(BlankInstruction)",
      "空白だけの次の指示を送れる"),
+
+    # --- 3 回目（Slack）で足した性質と、広げた性質 ---
+    ("slackPostsAtMostOncePerEntry", "decision-queue.qnt", "apply-to-source.qnt",
+     "    else if (entry.reflection == Unconfirmed) SlackCheckFirst(request)\n",
+     "    else if (false) SlackCheckFirst(request)\n",
+     "送りかけた記録を、確かめずに送り直す"),
+    ("slackPostsAtMostOncePerEntry", "decision-queue.qnt", "apply-to-source.qnt",
+     "SlackSendNow({ saved: { db: { ...db, log: setReflection(db.log, entry.id, Unconfirmed) }, events: [] }, request: request })",
+     "SlackSendNow({ saved: { db: db, events: [] }, request: request })",
+     "送る前に何も保存しない（Hermes と同じにする。記録の前に落ちると、送り直しで二重に届く）"),
+    ("slackRecordsMatchSlack", "decision-queue.qnt", "apply-to-source.qnt",
+     "| SlackOutcomeUnknown => { db: settle(db, request.entryId, Unconfirmed), events: [] }",
+     "| SlackOutcomeUnknown => { db: settle(db, request.entryId, SendFailed), events: [] }",
+     "時間切れを「送れなかった」と記録する"),
+    ("reflectedOnlyAfterDelivery", "decision-queue.qnt", "apply-to-source.qnt",
+     "| SlackNotPosted => { db: settle(db, request.entryId, SendFailed), events: [] }",
+     "| SlackNotPosted => { db: settle(db, request.entryId, Reflected), events: [] }",
+     "Slack に投稿できなかったのに「届いた」と記録する"),
+    ("noReplyToResolvedWait", "decision-queue.qnt", "apply-to-source.qnt",
+     "    else if (db.resolvedWaits.contains(request.itemId))\n",
+     "    else if (false)\n",
+     "Slack 側で答え済みかを見ずに Slack に送る"),
+    ("slackGetsOnlyRepliesAndReactions", "decision-queue.qnt", "apply-to-source.qnt",
+     "          | MarkDone => NoSend\n",
+     "          | MarkDone => SendToSlack(PostReply(\"done\"))\n",
+     "完了でも Slack に「done」と返す"),
+    ("slackMessagesNeverLostOrDoubled", "decision-queue.qnt", "ingest-slack.qnt",
+     "    else if (isPendingFor(db, m.conversation)) Err(SlackItemBusy)\n",
+     "    else if (isPendingFor(db, m.conversation)) Ok({ db: { ...db, slackCovered: db.slackCovered.put(m.conversation, m.ts) }, events: [] })\n",
+     "猶予中の会話のメッセージを、項目にせずにカーソルだけ進める（そのメッセージを落とす）"),
+    ("slackMessagesNeverLostOrDoubled", "decision-queue.qnt", "ingest-slack.qnt",
+     "    else if (isPendingFor(db, m.conversation)) Err(SlackItemBusy)\n",
+     "",
+     "猶予中の会話に、2つ目の項目を作る"),
+    ("slackResolvedOnlyWhenAnswered", "decision-queue.qnt", "ingest-slack.qnt",
+     "    else if (latestOf(openItems[0]) > upTo) Err(NewerMessageWaiting)\n",
+     "",
+     "答えた後の新しいメッセージを見ずに、待ちを解消にする"),
+    ("reactionsComeFromAllowedSet", "decision-queue.qnt", "choose-action.qnt",
+     "if (SLACK_REACTIONS.contains(name)) Ok(Reaction(name)) else Err(ReactionNotOffered)",
+     "Ok(Reaction(name))",
+     "選べない絵文字でもリアクションできる"),
+    ("reactionsComeFromAllowedSet", "decision-queue.qnt", "queue.qnt",
+     "        | Reaction(name) => SLACK_REACTIONS.contains(name)\n",
+     "        | Reaction(name) => true\n",
+     "AI が提案した、選べない絵文字のリアクションを受け取る"),
+    ("slackDecisionsSeeLatestMessage", "decision-queue.qnt", "ingest-slack.qnt",
+     "        proposals: updated.foldl(db.proposals, (ps, element) => ps.put(element.id, NoProposal)),\n",
+     "",
+     "新しいメッセージが来ても、古いメッセージに向けた提案を残す"),
+    ("slackDecisionsSeeLatestMessage", "decision-queue.qnt", "ingest-slack.qnt",
+     "        awaiting: match db.awaiting { | Showing(preview) => if (isFor(preview.item, m.conversation)) NoDialog else db.awaiting | NoDialog => NoDialog },\n",
+     "",
+     "新しいメッセージが来ても、開いていた確認ダイアログをそのままにする"),
 ]
 
 
@@ -196,6 +260,12 @@ def apply_mutation(src, old, new):
             return None, count
         src = src.replace(o, n)
     return src, 1
+
+
+def declared(spec, keyword):
+    """Names declared with `keyword` (observation / run) in a spec file."""
+    with open(os.path.join(SPECS, spec), encoding="utf-8") as fh:
+        return re.findall(r"^\s*" + keyword + r"\s+(\w+)", fh.read(), re.M)
 
 
 def main():
@@ -213,11 +283,23 @@ def main():
         code, text = quint(["test", spec], SPECS)
         print(text)
         ok = ok and code == 0
-        section(f"run {spec} {' '.join(RUN_ARGS)}")
-        code, text = quint(["run", spec] + RUN_ARGS, SPECS)
+        missing = [r for r in declared(spec, "run") if not re.search(r"ok " + r + r" passed [1-9]", text)]
+        if missing:
+            ok = False
+            print(f"SCENARIOS NOT REPORTED AS PASSING: {missing}")
+        args = RUN_ARGS_BY_SPEC.get(spec, RUN_ARGS)
+        section(f"run {spec} {' '.join(args)}")
+        code, text = quint(["run", spec] + args, SPECS)
         summary = text[text.find("[ok]"):] if "[ok]" in text else text[-4000:]
         print(summary)
         ok = ok and code == 0 and "[ok]" in text
+        counts = dict(re.findall(r"^(\w+) was observed in (\d+) trace", text, re.M))
+        unreached = [o for o in declared(spec, "observation") if int(counts.get(o, "0")) == 0]
+        if unreached:
+            ok = False
+            print(f"OBSERVATIONS REACHED BY ZERO TRACES: {unreached}")
+        else:
+            print(f"every observation reached ({len(counts)} observations)")
 
     section("mutations: break each invariant once (expect a violation)")
     for invariant, spec, target, old, new, what in MUTATIONS:
@@ -235,7 +317,7 @@ def main():
                 continue
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(mutated)
-            code, text = quint(["run", spec, "--invariant", invariant] + MUTATION_ARGS, tmp)
+            code, text = quint(["run", spec, "--invariant", invariant] + MUTATION_ARGS_BY_SPEC.get(spec, MUTATION_ARGS), tmp)
             violated = "[violation]" in text
             first = next((l for l in text.splitlines() if "violation" in l.lower()), text.strip().splitlines()[-1] if text.strip() else "")
             print(f"{invariant}: {'violated as expected' if violated else 'NOT VIOLATED'} | {what} | {first.strip()}", flush=True)

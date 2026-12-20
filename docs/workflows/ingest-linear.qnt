@@ -44,7 +44,7 @@ module ingestLinear {
   /// 通知 → 項目（ToItem）。下書きも質問もない、破壊的でない課題
   pure def toItem(n: LinearNotification, kind: ItemKind): Item = {
     id: n.itemId, source: Linear, kind: kind, destructive: false,
-    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked,
   }
 
   /// ステップ1: 接続しているかを確かめる（EnsureConnected）

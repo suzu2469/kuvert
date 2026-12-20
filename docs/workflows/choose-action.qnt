@@ -32,6 +32,10 @@ module chooseAction {
     | BlankInstruction
     // 選択肢のある質問に答えていない（エージェントへの回答）
     | UnansweredQuestions
+    // リアクションの絵文字をまだ選んでいない（リアクション）
+    | NoReactionChosen
+    // 選んだ絵文字が、選べるリアクションの集合にない（リアクション）
+    | ReactionNotOffered
 
   /// ステップ1: 確認中でないかを確かめる（EnsureNoDialog）
   pure def ensureNoDialog(db: Db): Result[Db, ChooseActionError] =
@@ -50,7 +54,8 @@ module chooseAction {
   pure def ensureOffered(target: Item, kind: ActionKind): Result[ActionKind, ChooseActionError] =
     if (actionsFor(target.kind).contains(kind)) Ok(kind) else Err(ActionNotOffered)
 
-  /// ステップ4: 操作の中身を作る（BuildContent）。送信と次の指示は空でない下書きから、回答は選択肢の質問すべての答えから
+  /// ステップ4: 操作の中身を作る（BuildContent）。送信と次の指示は空でない下書きから、回答は選択肢の質問すべての答えから、
+  /// リアクションは選んだ絵文字（決まった集合の中だけ）から
   pure def buildContent(target: Item, kind: ActionKind): Result[Content, ChooseActionError] =
     match kind {
       | SendReply => match target.draft {
@@ -64,7 +69,10 @@ module chooseAction {
       | AnswerAgent => if (unansweredCount(target) > 0) Err(UnansweredQuestions) else Ok(AgentAnswers(target.answers))
       | Approve => Ok(NoContent)
       | Merge => Ok(NoContent)
-      | React => Ok(NoContent)
+      | React => match target.reaction {
+        | ReactionPicked(name) => if (SLACK_REACTIONS.contains(name)) Ok(Reaction(name)) else Err(ReactionNotOffered)
+        | NoReactionPicked => Err(NoReactionChosen)
+      }
       | Allow => Ok(NoContent)
       | Deny => Ok(NoContent)
       | AllowForSession => Ok(NoContent)
