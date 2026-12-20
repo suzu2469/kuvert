@@ -103,6 +103,8 @@ def handler(state: State):
             args = self.args()
             if url.path.startswith("/_control/"):
                 return self.control(url.path.removeprefix("/_control/"), args)
+            if not url.path.startswith("/api/"):
+                return self.reply(404, {"ok": False})  # not the Web API (a port probe)
             method = url.path.removeprefix("/api/")
             token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
             with state.lock:
