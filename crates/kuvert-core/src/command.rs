@@ -11,13 +11,17 @@ use crate::domain::accept_proposal::{AcceptProposalError, accept_proposal};
 use crate::domain::answer_confirmation::{
     AnswerConfirmationError, ConfirmationAnswer, answer_confirmation,
 };
-use crate::domain::apply_to_source::{HermesAnswer, ReplyRequest, record_reply};
+use crate::domain::apply_to_source::{
+    HermesAnswer, ReplyRequest, SlackAnswer, SlackCheck, SlackRequest, record_reply,
+    record_slack_check, record_slack_reply,
+};
 use crate::domain::choose_action::{ChooseActionCommand, ChooseActionError, choose_action};
 use crate::domain::finalize_pending_action::{FinalizeError, finalize_pending_action};
 use crate::domain::ingest_hermes::{HermesSignal, IngestHermesError, ingest_hermes};
 use crate::domain::ingest_linear::{IngestLinearError, LinearPage, ingest_linear};
+use crate::domain::ingest_slack::{IngestSlackError, SlackSignal, ingest_slack};
 use crate::domain::propose_action::{ClaudeAnswer, ProposeActionError, propose_action};
-use crate::domain::queue::{DecisionQueue, QuestionAnswer, Saved, Settings, Source};
+use crate::domain::queue::{DecisionQueue, QuestionAnswer, Saved, Settings, SlackAccount, Source};
 use crate::domain::reconnect_source::{ReauthResult, ReconnectError, reconnect_source};
 use crate::domain::remake_proposal::{RemakeProposalCommand, RemakeProposalError, remake_proposal};
 use crate::domain::simple_types::{EntryId, ItemId, Timestamp};
@@ -38,19 +42,28 @@ pub enum Command {
     Reconnect(Source, ReauthResult),
     IngestLinear(LinearPage),
     IngestHermes(HermesSignal),
+    IngestSlack(SlackSignal),
     Propose(ItemId, ClaudeAnswer),
     Remake(RemakeProposalCommand, ClaudeAnswer),
     Accept(ItemId),
     Skip(ItemId),
     RecordReply(ReplyRequest, HermesAnswer),
+    RecordSlackReply(SlackRequest, SlackAnswer),
+    RecordSlackCheck(SlackRequest, SlackCheck),
 }
 
-/// ワークフローではない世界の変化（ルール11）: 下書き・回答の入力、設定。確定まで外に何も出ない
+/// ワークフローではない世界の変化（ルール11）: 下書き・回答・リアクションの絵文字の入力、設定。確定まで外に何も出ない
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     EditDraft(ItemId, String),
     AnswerQuestion(ItemId, usize, QuestionAnswer),
+    /// リアクションの絵文字を選ぶ（Slack の name）
+    PickReaction(ItemId, String),
     Settings(Settings),
+    /// Slack にトークンを貼った（auth.test の持ち主を、まだ知らなければ覚える）
+    RememberSlackAccount(SlackAccount),
+    /// Slack のトークンを消した（持ち主を忘れる）
+    ForgetSlackAccount,
 }
 
 /// 外部の呼び出しが要る頼みごと（runtime が、呼ぶ前の判断 → 呼ぶ → Command の順に進める）
@@ -77,6 +90,7 @@ pub enum WorkflowError {
     Reconnect(ReconnectError),
     IngestLinear(IngestLinearError),
     IngestHermes(IngestHermesError),
+    IngestSlack(IngestSlackError),
     Propose(ProposeActionError),
     Remake(RemakeProposalError),
     Accept(AcceptProposalError),
@@ -99,13 +113,16 @@ pub fn execute(
         Command::Finalize => finalize_pending_action(db, now).map_err(WorkflowError::Finalize),
         Command::Wake => Ok(wake_snoozed_items(db, now)),
         Command::Reconnect(source, reauth) => {
-            reconnect_source(db, *source, *reauth).map_err(WorkflowError::Reconnect)
+            reconnect_source(db, *source, reauth).map_err(WorkflowError::Reconnect)
         }
         Command::IngestLinear(page) => {
             ingest_linear(db, page, now).map_err(WorkflowError::IngestLinear)
         }
         Command::IngestHermes(signal) => {
             ingest_hermes(db, signal).map_err(WorkflowError::IngestHermes)
+        }
+        Command::IngestSlack(signal) => {
+            ingest_slack(db, signal, now).map_err(WorkflowError::IngestSlack)
         }
         Command::Propose(id, answer) => {
             propose_action(db, id, answer.clone()).map_err(WorkflowError::Propose)
@@ -116,6 +133,10 @@ pub fn execute(
         Command::Accept(id) => accept_proposal(db, id, now).map_err(WorkflowError::Accept),
         Command::Skip(id) => skip_item(db, id).map_err(WorkflowError::Skip),
         Command::RecordReply(request, answer) => Ok(record_reply(db, request, *answer)),
+        Command::RecordSlackReply(request, answer) => {
+            Ok(record_slack_reply(db, request, answer, now))
+        }
+        Command::RecordSlackCheck(request, check) => Ok(record_slack_check(db, request, *check)),
     }
 }
 
@@ -125,7 +146,10 @@ pub fn change(db: &DecisionQueue, change: &Change) -> Saved {
     let next = match change {
         Change::EditDraft(id, text) => db.edit_draft(id, text.clone()),
         Change::AnswerQuestion(id, index, answer) => db.answer_question(id, *index, answer.clone()),
+        Change::PickReaction(id, name) => db.pick_reaction(id, name.clone()),
         Change::Settings(settings) => db.change_settings(settings.clone()),
+        Change::RememberSlackAccount(account) => db.remember_slack_account(account.clone()),
+        Change::ForgetSlackAccount => db.forget_slack_account(),
     };
     Saved::new(next, Vec::new())
 }

@@ -2,7 +2,7 @@
 
 Slack・Gmail・GitHub・Linear・AI エージェント（Claude Code、Hermes）から届く「自分の判断待ち」を 1 つのキューに集め、キーボードで 1 件ずつ処理するデスクトップアプリ。GPUI（Rust）製で、macOS と Windows で動く。
 
-今の版は Hermes Agent（承認・質問・完了報告・停止）と Linear（通知、読み取りだけ）から判断待ちを取り込み、Claude が項目ごとに操作を提案する。返事を送るのは Hermes だけ。データは OS のアプリ用フォルダの SQLite（`%APPDATA%/kuvert`、`~/Library/Application Support/kuvert`）、API キーは OS の資格情報ストアに置く。
+今の版は Hermes Agent（承認・質問・完了報告・停止）、Linear（通知、読み取りだけ）と Slack（DM、自分へのメンション、自分のスレッドへの返信）から判断待ちを取り込み、Claude が項目ごとに操作を提案する。返事を送るのは Hermes と Slack（スレッドへの返信と 4 つの絵文字のリアクション）だけ。データは OS のアプリ用フォルダの SQLite（`%APPDATA%/kuvert`、`~/Library/Application Support/kuvert`）、API キーは OS の資格情報ストアに置く。
 
 ## 使い始める
 
@@ -21,6 +21,38 @@ Slack・Gmail・GitHub・Linear・AI エージェント（Claude Code、Hermes�
    ```
 
    kuvert は 127.0.0.1 でだけ待ち受け、返事はゲートウェイ（`hermes gateway attach`）経由で送る。
+4. Slack を使うなら、自分のワークスペースに自分用の Slack アプリを作り、そのユーザートークンを設定の「Slack ユーザートークン」に貼る（理由は [ADR 0001](docs/adr/0001-slack-connection.md)）。
+
+   1. <https://api.slack.com/apps> の「Create New App」→「From a manifest」で、自分のワークスペースを選び、次のマニフェストを貼る。
+   2. 「Install to Workspace」で入れる（ワークスペースによっては管理者の承認が要る）。
+   3. 「OAuth & Permissions」の「User OAuth Token」（`xoxp-` で始まる）を写し、kuvert の設定に貼る。
+
+   ```yaml
+   display_information:
+     name: kuvert-personal
+     description: 自分の判断待ちを kuvert に集める
+   oauth_config:
+     scopes:
+       user:
+         - search:read
+         - channels:history
+         - groups:history
+         - im:history
+         - mpim:history
+         - channels:read
+         - groups:read
+         - im:read
+         - mpim:read
+         - users:read
+         - chat:write
+         - reactions:write
+   settings:
+     org_deploy_enabled: false
+     socket_mode_enabled: false
+     token_rotation_enabled: false
+   ```
+
+   貼ると、kuvert はトークンの持ち主（ワークスペースとユーザー）を覚え、60 秒ごとに読む（初めては過去 3 日分）。Slack を既読にはしない。トークンが無効になったり権限が足りなくなったりすると「再認証が必要」になり、理由と足りない権限を出す。再接続は貼り直しで、前と同じワークスペース・同じユーザーのトークンだけを通す。同じデータを 2 つの kuvert で開くと返信が二重に届きうるので、2 つ目は「kuvert はもう起動しています」とだけ出して動かない。
 
 ## インストール
 
@@ -51,7 +83,7 @@ node design/test/flow.mjs        # HTML モックの動作確認。Chrome が要
 | `crates/kuvert-app` | GPUI の画面とキー操作 |
 | `crates/kuvert-hermes` | Hermes Agent との連携（webhook の受信とゲートウェイへの返事） |
 | `crates/kuvert-linear` | Linear の通知を読む（読み取り専用） |
-| `crates/kuvert-slack` | Slack Web API のクライアント（ユーザートークン。DTO を返すだけで、まだ runtime からは使わない） |
+| `crates/kuvert-slack` | Slack Web API のクライアント（ユーザートークン。1 回の呼び出しで DTO を返すだけ。読み取りの間隔・送り直し・確かめは runtime） |
 | `crates/kuvert-claude` | Claude API（構造化出力とモデル一覧） |
 | `crates/kuvert-secrets` | API キーを OS の資格情報ストアに置く |
 | `conformance/hermes` | 実際の Hermes を相手にした連携の確認スクリプトと記録 |
@@ -69,6 +101,9 @@ node design/test/flow.mjs        # HTML モックの動作確認。Chrome が要
 | `KUVERT_SAMPLE=1` | 架空のサンプルをメモリに置いて動かす（SQLite も通信も使わない） |
 | `KUVERT_DATA_DIR` | SQLite を置くフォルダ |
 | `KUVERT_LINEAR_ENDPOINT` | Linear の GraphQL の URL（偽のサーバー） |
+| `KUVERT_SLACK_ENDPOINT` | Slack Web API の URL（偽のサーバー） |
+| `KUVERT_SLACK_TIMEOUT_MS` | Slack の 1 回の呼び出しを待つ時間（既定 30 秒） |
+| `KUVERT_SLACK_CHECK_AFTER_MS` | Slack に送った応答が届かなかったとき、会話を読んで確かめるまでの時間（既定 30 秒） |
 | `KUVERT_CLAUDE_BASE_URL` | Claude API の URL（偽のサーバー） |
 | `KUVERT_SECRET_SERVICE` | 資格情報ストアのサービス名（既定 `kuvert`。テストは `kuvert-selftest`） |
 | `KUVERT_SCRIPT` / `KUVERT_EXIT_AFTER_MS` | 起動後に押すキー / 何ミリ秒後に終わるか（スモークとスクリーンショット） |

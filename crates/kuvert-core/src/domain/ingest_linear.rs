@@ -7,8 +7,8 @@
 //! にして、ここへ `LinearPage` として渡す。Linear には何も書かない（A3）。
 
 use super::queue::{
-    Connection, DecisionQueue, Item, ItemBody, ItemKind, Notice, Outage, Saved, Source, SourceRef,
-    add_if_new,
+    AuthProblem, Connection, DecisionQueue, Item, ItemBody, ItemKind, Notice, Outage, Saved,
+    Source, SourceRef, add_if_new,
 };
 use super::simple_types::{ItemId, LinearCursor, Timestamp, UntrustedText};
 
@@ -142,7 +142,7 @@ pub fn ingest_linear(
                 Source::Linear,
                 Connection::NeedsReauth(Outage {
                     since: now,
-                    error: "unauthorized".to_string(),
+                    problem: AuthProblem::TokenRejected("unauthorized".to_string()),
                 }),
             );
             Ok(Saved::new(db.clone().with_sources(sources), Vec::new()))

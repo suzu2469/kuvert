@@ -40,7 +40,7 @@ module ingestHermes {
   pure def toItem(w: HermesWait): Item = {
     val base = {
       id: w.itemId, source: Hermes, kind: Permission, destructive: false,
-      draft: NoDraft, questions: [], answers: Map(), sourceRef: HermesSession(w.session), skipped: false,
+      draft: NoDraft, questions: [], answers: Map(), sourceRef: HermesSession(w.session), skipped: false, reaction: NoReactionPicked, messages: [],
     }
     match w.wait {
       | ApprovalWait => { ...base, kind: Permission, destructive: true }

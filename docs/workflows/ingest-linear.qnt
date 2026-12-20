@@ -44,14 +44,14 @@ module ingestLinear {
   /// 通知 → 項目（ToItem）。下書きも質問もない、破壊的でない課題
   pure def toItem(n: LinearNotification, kind: ItemKind): Item = {
     id: n.itemId, source: Linear, kind: kind, destructive: false,
-    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false,
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked, messages: [],
   }
 
   /// ステップ1: 接続しているかを確かめる（EnsureConnected）
   pure def ensureConnected(db: Db): Result[Db, IngestLinearError] =
     match db.sources.get(Linear) {
       | Connected => Ok(db)
-      | NeedsReauth => Err(LinearNotConnected)
+      | NeedsReauth(_) => Err(LinearNotConnected)
     }
 
   /// ステップ3: 新しい項目を足し（AddIfNew。知っている項目は足さない）、カーソルを読んだ最後の通知まで進める（AdvanceCursor）
@@ -69,7 +69,7 @@ module ingestLinear {
       | Err(error) => Err(error)
       | Ok(_) => match page {
         | Unreachable => Err(LinearUnreachable)
-        | Unauthorized => Ok({ db: { ...db, sources: db.sources.set(Linear, NeedsReauth) }, events: [] })
+        | Unauthorized => Ok({ db: { ...db, sources: db.sources.set(Linear, NeedsReauth(TokenRejected("unauthorized"))) }, events: [] })
         | Fetched(notifications) => Ok(addNotifications(db, notifications))
       }
     }

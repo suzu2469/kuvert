@@ -14,8 +14,13 @@
 //   選べる操作は項目の種類（ItemKind。各ソースの取り込みが決める）だけで決まる。
 // - 項目の種類ごとに持つもの（下書きは Thread・Mail・完了報告・停止、質問は Clarify）は、ここでは1つのレコードに
 //   まとめた。Rust では種類ごとの enum にする（合意のまとめの「Rust への対応」）。
-// - ソースの参照（SourceRef）は、Hermes に返事をするのに要るもの（セッション）だけを書いた。実際は Linear の
-//   通知 ID、Hermes の prompt_id・execution_generation・質問の qid も持つ（infrastructure が使う）。
+// - ソースの参照（SourceRef）は、Hermes に返事をするのに要るもの（セッション）と、Slack の会話と、項目が見た最新の
+//   メッセージ（の ts）と、Slack の項目の画面に出すもの（会話の名前、Slack で開くリンク）だけを書いた。実際は Linear の通知 ID、Hermes の prompt_id・execution_generation・質問の qid、
+//   Slack のチャンネル・スレッドの親の ts も持つ（infrastructure が使う）。Slack の会話（conversation）は、実際は
+//   チャンネルと、スレッドの親の ts（なければ「なし」）の組。DM はスレッドでなければその DM へ返す（合意 C4）。
+// - Slack の ts は、検査では会話をまたいで増える整数にした（実際は「秒.連番」の文字列。比べ方は同じ）。
+// - 画面に出すだけのもの（メッセージの送り手・時刻・本文、会話の名前、リンク、Slack のワークスペースとユーザー、
+//   再認証が必要な理由）は型に持つが、どの判断も読まない。比べるのは会話・ts・ID だけ。
 module queue {
 
   type Result[ok, err] = Ok(ok) | Err(err)
@@ -53,8 +58,22 @@ module queue {
   /// 未確認の下書き（UnconfirmedDraft）。ない（NoDraft）OR 下書きの文面
   type Draft = NoDraft | DraftText(str)
 
-  /// ソースの参照（SourceRef）= Hermes のセッション OR それ以外
-  type SourceRef = HermesSession(str) | OtherRef
+  /// メッセージの表示（Message）。送り手の名前、時刻、本文。本文は信頼できない入力で、表示と AI への依頼（区切って）に
+  /// だけ使う。どの判断も読まない（3 回目。Slack の項目の画面に出す）
+  type MessageLine = { from: str, at: Time, text: str }
+
+  /// Slack の会話の参照（SlackThreadRef）。conversation は返信の行き先（DM、またはチャンネルとスレッドの親）を1つの
+  /// 文字列で表したもの。latest は、この項目が見た、他の人の最新のメッセージの ts（リアクションはこのメッセージに付ける）。
+  /// label は画面に出す会話の名前（#チャンネル、または DM の相手の名前）、permalink は「Slack で開く」のリンク（最新の
+  /// メッセージ）。どちらも表示だけ
+  type SlackThreadRef = { conversation: str, latest: int, label: str, permalink: str }
+
+  /// ソースの参照（SourceRef）= Hermes のセッション OR Slack の会話 OR それ以外
+  type SourceRef = HermesSession(str) | SlackThread(SlackThreadRef) | OtherRef
+
+  /// 選んだリアクション（ReactionPick）= まだ選んでいない OR 選んだ絵文字の名前（Slack の name。例 eyes）。
+  /// 下書きと同じく、確定まで外に何も出ない入力
+  type ReactionPick = NoReactionPicked | ReactionPicked(str)
 
   /// 判断待ちの項目（Item）
   type Item = {
@@ -70,10 +89,15 @@ module queue {
     sourceRef: SourceRef,
     // 後回しにしたか（スキップ。表示の並び順で、後回しにしていない項目の後ろに並ぶ）
     skipped: bool,
+    // 選んだリアクション（リアクションを選べる項目だけが使う）
+    reaction: ReactionPick,
+    // メッセージ（スレッド・メールの画面に出す。表示だけ）
+    messages: List[MessageLine],
   }
 
   /// 操作の中身（Content）= なし OR 返信の本文 OR エージェントへの回答 OR エージェントへの次の指示
-  type Content = NoContent | ReplyBody(str) | AgentAnswers(int -> str) | Instruction(str)
+  ///   OR リアクションの絵文字の名前（決まった集合の中だけ。SLACK_REACTIONS）
+  type Content = NoContent | ReplyBody(str) | AgentAnswers(int -> str) | Instruction(str) | Reaction(str)
 
   /// スヌーズの選択肢（SnoozeOption）
   type SnoozeOption = InOneHour | Tonight | TomorrowMorning | NextWeek
@@ -136,9 +160,10 @@ module queue {
   type Confirmation = ConfirmedInDialog(Content) | NoDialogNeeded
 
   /// 外部への反映（Reflection）= まだ（反映しない操作もこのまま）OR 届いた OR 送れなかった（再送できる）
-  ///   OR 答えられなかった（Hermes 側で解消済み。送らなかった、または受け付けられなかった）。
+  ///   OR 答えられなかった（Hermes 側・Slack 側で解消済み。送らなかった、または受け付けられなかった）
+  ///   OR 届いたか分からない（Slack に送り始めた。結果を記録する前に落ちた・時間切れ。送り直す前に Slack を読んで確かめる）。
   /// 「届いた」は、各サービスに反映する（apply-to-source.qnt）が、送信が受け付けられた後にだけ書く
-  type Reflection = NotReflected | Reflected | SendFailed | NotAnswerable
+  type Reflection = NotReflected | Reflected | SendFailed | NotAnswerable | Unconfirmed
 
   /// 監査ログの記録（AuditEntry）
   type LogEntry = {
@@ -156,16 +181,26 @@ module queue {
     endsAt: Time,
   }
 
-  /// ソースの接続（Connection）= 接続済み OR 再認証が必要
-  type Connection = Connected | NeedsReauth
+  /// 再認証が必要な理由（AuthProblem）= トークン・キーが無効（Slack の invalid_auth・token_revoked・account_inactive、
+  /// Linear の unauthorized。そのコード）OR 権限が足りない（足りない権限の名前。Slack の missing_scope）。画面に出すだけ（合意 C8）
+  type AuthProblem = TokenRejected(str) | ScopeMissing(str)
+
+  /// ソースの接続（Connection）= 接続済み OR 再認証が必要（その理由）
+  type Connection = Connected | NeedsReauth(AuthProblem)
+
+  /// Slack のトークンの持ち主（SlackAccount）。ワークスペースとユーザーの ID（auth.test。画面には名前も出す）
+  type SlackAccount = { team: str, user: str }
+
+  /// Slack の接続先（SlackAccountState）= まだトークンを貼っていない OR この持ち主のトークンで接続した
+  type SlackAccountState = NoSlackAccount | ConnectedAs(SlackAccount)
 
   /// 他のワークフローに知らせるイベント
   type QueueEvent =
-    // 操作が確定した → 各サービスに反映する（apply-to-source.qnt。今回は Hermes への返事だけ）
+    // 操作が確定した → 各サービスに反映する（apply-to-source.qnt。Hermes への返事と、Slack への返信・リアクション）
     | ActionFinalized({ entryId: EntryId, itemId: ItemId, source: Source, operation: Operation })
-    // ソースに再接続した → 取り込み（Linear なら、すぐに読みに行く）
+    // ソースに再接続した → 取り込み（Linear・Slack なら、すぐに読みに行く）
     | SourceReconnected(Source)
-    // 項目を取り込んだ → 提案を作る
+    // 項目を取り込んだ（Slack では、新しいメッセージで項目を更新したときも）→ 提案を作る
     | ItemIngested(ItemId)
 
   /// 保存される状態（1つのトランザクションで、まとめて書き込む）
@@ -183,8 +218,12 @@ module queue {
     proposals: ItemId -> ProposalState,
     // Linear の読み取りのカーソル（この番号までの通知は処理した）
     linearCursor: int,
+    // Slack の会話ごとに、どの ts までの他の人のメッセージを項目にしたか（会話ごとのカーソル。ないキーは 0）
+    slackCovered: str -> int,
     log: List[LogEntry],
     sources: Source -> Connection,
+    // Slack のトークンの持ち主（再接続は同じ持ち主のときだけ通す。合意 C8）
+    slackAccount: SlackAccountState,
     settings: Settings,
   }
 
@@ -192,6 +231,8 @@ module queue {
   type Saved = { db: Db, events: List[QueueEvent] }
 
   pure val GRACE_CHOICES: Set[Time] = Set(5, 10, 30)
+  /// 選べるリアクション（Slack の絵文字の name）。✅ 済み、👀 見ます、👍 了解、🙏 ありがとう（合意 C4）
+  pure val SLACK_REACTIONS: Set[str] = Set("white_check_mark", "eyes", "+1", "pray")
   pure val DEFAULT_MODEL: ModelId = "claude-opus-5-5"
 
   // =====================================================================
@@ -264,7 +305,7 @@ module queue {
     target.questions.indices().filter(i => target.questions[i] == ChoiceQuestion and not(target.answers.keys().contains(i))).size()
 
   /// 操作の中身が、操作の種類に合っているか（ContentFits）。送信と次の指示は空でない文、回答は選択肢の質問すべての答え
-  /// （質問の番号の範囲の中だけ）、それ以外は中身なし。AI の提案を型付きにするときに使う
+  /// （質問の番号の範囲の中だけ）、リアクションは決まった絵文字の1つ、それ以外は中身なし。AI の提案を型付きにするときに使う
   pure def contentFits(target: Item, kind: ActionKind, content: Content): bool =
     match kind {
       | SendReply => match content {
@@ -280,6 +321,10 @@ module queue {
           answers.keys().forall(i => i >= 0 and i < target.questions.length()),
           target.questions.indices().forall(i => target.questions[i] == ChoiceQuestion implies answers.keys().contains(i)),
         }
+        | _ => false
+      }
+      | React => match content {
+        | Reaction(name) => SLACK_REACTIONS.contains(name)
         | _ => false
       }
       | _ => content == NoContent

@@ -14,4 +14,5 @@ pub mod hermes;
 pub mod linear;
 pub mod runtime;
 pub mod secrets;
+pub mod slack;
 pub mod store;

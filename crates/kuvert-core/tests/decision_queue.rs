@@ -1,8 +1,9 @@
-//! decision-queue.qnt の `run` 1 本 = この単体テスト 1 本（同じ名前を snake_case にした。34 本）。
+//! decision-queue.qnt の `run` 1 本 = この単体テスト 1 本（同じ名前を snake_case にした。45 本）。
 //!
 //! 仕様: docs/workflows/decision-queue.qnt（シナリオ）。世界（INITIAL_DB、4 件、時刻 0、Linear は再認証が必要、
-//! 確認はエージェント・片付けとも切、猶予 10 秒、モデルは既定）、届きうる Linear の通知と Hermes の待ち、
-//! Hermes が返事を受け取る様子（hermesReceive）も仕様と同じ。
+//! 確認はエージェント・片付けとも切、猶予 10 秒、モデルは既定、Slack のスレッドは ts 1 まで読んだ）、届きうる
+//! Linear の通知と Hermes の待ち、Hermes が返事を受け取る様子（hermesReceive）、Slack の会話と送信の様子
+//! （slackPost・slackCheck）も仕様と同じ。Slack の ts は、仕様の整数 n を `n.000000` にした。
 //! ワークフローは `kuvert_core::command::execute`（保存先が使うのと同じ入口）で動かし、失敗したら状態も
 //! アウトボックスも変えないこと（failureSavesNothing）を `World::run` が毎回確かめる。
 
@@ -12,7 +13,8 @@ use kuvert_core::command::{Change, Command, WorkflowError, execute};
 use kuvert_core::domain::accept_proposal::AcceptProposalError;
 use kuvert_core::domain::answer_confirmation::ConfirmationAnswer;
 use kuvert_core::domain::apply_to_source::{
-    HermesAnswer, HermesReply, ReplyDecision, ReplyRequest, decide_reply,
+    HermesAnswer, HermesReply, ReplyDecision, ReplyRequest, SlackAnswer, SlackCheck, SlackReply,
+    SlackRequest, decide_reply,
 };
 use kuvert_core::domain::choose_action::{ChooseActionCommand, ChooseActionError};
 use kuvert_core::domain::finalize_pending_action::FinalizeError;
@@ -22,18 +24,20 @@ use kuvert_core::domain::ingest_hermes::{
 use kuvert_core::domain::ingest_linear::{
     IngestLinearError, LinearNotification, LinearNotificationType, LinearPage,
 };
+use kuvert_core::domain::ingest_slack::{IngestSlackError, SlackMessage, SlackSignal};
 use kuvert_core::domain::propose_action::{ClaudeAnswer, ProposeActionError, Suggestion};
 use kuvert_core::domain::queue::{
-    ActionKind, AuditEntry, Awaiting, Basis, Confirmation, Connection, Content, Correction,
-    DecisionQueue, DestructiveChange, EntryState, HermesWaitRef, Item, ItemBody, LinearTodo,
-    Notice, Operation, Outage, PendingSlot, Proposal, ProposalFailure, ProposalNote, ProposalState,
-    Question, QuestionAnswer, QueueEvent, Reflection, Settings, SnoozeOption, Source, SourceRef,
-    Sources, SuggestedContent, UnconfirmedDraft, proposal_of,
+    ActionKind, AuditEntry, AuthProblem, Awaiting, Basis, Confirmation, Connection, Content,
+    Correction, DecisionQueue, DestructiveChange, EntryState, HermesWaitRef, Item, ItemBody,
+    LinearTodo, Message, Notice, Operation, Outage, PendingSlot, Proposal, ProposalFailure,
+    ProposalNote, ProposalState, Question, QuestionAnswer, QueueEvent, ReactionPick, Reflection,
+    Settings, SlackAccount, SlackConversation, SlackReaction, SlackThreadRef, SnoozeOption, Source,
+    SourceRef, Sources, SuggestedContent, UnconfirmedDraft, proposal_of,
 };
 use kuvert_core::domain::reconnect_source::{ReauthResult, ReconnectError};
 use kuvert_core::domain::remake_proposal::{RemakeProposalCommand, RemakeProposalError};
 use kuvert_core::domain::simple_types::{
-    EntryId, Grace, ItemId, LinearCursor, ModelId, ReplyText, Timestamp, UntrustedText,
+    EntryId, Grace, ItemId, LinearCursor, ModelId, ReplyText, SlackTs, Timestamp, UntrustedText,
 };
 use kuvert_core::domain::skip_item::SkipItemError;
 use kuvert_core::domain::snooze_item::{SnoozeItemCommand, SnoozeItemError};
@@ -77,7 +81,105 @@ fn permission() -> Item {
     )
 }
 
-/// Slack のスレッド。下書きがある
+/// Slack の ts（仕様の整数 n）
+fn ts(n: u64) -> SlackTs {
+    SlackTs::parse(&format!("{n}.000000")).unwrap()
+}
+
+/// Slack の会話（スレッドと DM。仕様の SLACK_THREAD・SLACK_DM）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Conv {
+    Thread,
+    Dm,
+}
+
+impl Conv {
+    fn key(self) -> SlackConversation {
+        match self {
+            Conv::Thread => SlackConversation {
+                channel: "C0EXAMPLE1".to_string(),
+                thread_ts: Some(ts(1)),
+            },
+            Conv::Dm => SlackConversation {
+                channel: "D0EXAMPLE1".to_string(),
+                thread_ts: None,
+            },
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Conv::Thread => "C0EXAMPLE1-t1",
+            Conv::Dm => "D0EXAMPLE1",
+        }
+    }
+}
+
+/// 腐敗防止層が作る項目の ID（SLACK_ITEM_IDS）
+fn slack_item_id(c: Conv, n: u64) -> ItemId {
+    match (c, n) {
+        (Conv::Thread, 1) => id("sl-release"),
+        (Conv::Thread, n) => id(&format!("sl-t1-{n}")),
+        (Conv::Dm, n) => id(&format!("sl-dm-{n}")),
+    }
+}
+
+/// メッセージの表示（検査では区別しない）
+fn line(n: u64) -> Message {
+    Message {
+        from: "other".to_string(),
+        at: ts(n).at(),
+        text: UntrustedText::new(""),
+    }
+}
+
+/// Slack のメッセージ（slackMessage）
+fn slack_message(c: Conv, n: u64) -> SlackMessage {
+    SlackMessage {
+        conversation: c.key(),
+        ts: ts(n),
+        item_id: slack_item_id(c, n),
+        line: line(n),
+        label: c.name().to_string(),
+        permalink: String::new(),
+        reason: String::new(),
+    }
+}
+
+fn seen(c: Conv, n: u64) -> SlackSignal {
+    SlackSignal::MessageSeen(Box::new(slack_message(c, n)))
+}
+
+fn answered(c: Conv, up_to: u64) -> SlackSignal {
+    SlackSignal::WaitAnswered {
+        conversation: c.key(),
+        up_to: ts(up_to),
+    }
+}
+
+/// Slack のトークンの持ち主（自分と、別の人）
+fn slack_me() -> SlackAccount {
+    SlackAccount {
+        team_id: "T0EXAMPLE1".to_string(),
+        user_id: "U0EXAMPLE1".to_string(),
+        team_name: "Example Co".to_string(),
+        user_name: "me".to_string(),
+    }
+}
+
+fn slack_other() -> SlackAccount {
+    SlackAccount {
+        user_id: "U0EXAMPLE2".to_string(),
+        user_name: "other".to_string(),
+        ..slack_me()
+    }
+}
+
+fn token_rejected(code: &str) -> AuthProblem {
+    AuthProblem::TokenRejected(code.to_string())
+}
+
+/// Slack のスレッド（THREAD）。最初のメッセージ ts 1 を見ていて、下書きがある
 fn thread() -> Item {
     Item::new(
         id("sl-release"),
@@ -86,10 +188,16 @@ fn thread() -> Item {
         notice("sl-release"),
         None,
         ItemBody::Thread {
-            messages: Vec::new(),
+            messages: vec![line(1)],
             draft: UnconfirmedDraft::new("draft-a"),
+            reaction: ReactionPick::NoReactionPicked,
         },
-        SourceRef::Other,
+        SourceRef::Slack(SlackThreadRef {
+            conversation: Conv::Thread.key(),
+            latest: ts(1),
+            label: Conv::Thread.name().to_string(),
+            permalink: String::new(),
+        }),
     )
 }
 
@@ -320,13 +428,117 @@ impl Hermes {
     }
 }
 
-/// 直前の「各サービスに反映する」の補足（decision-queue.qnt の Note）
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 直前の遷移の補足（decision-queue.qnt の Note）
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Note {
     Quiet,
     NothingSent,
     AlreadyHandled,
     NotSentResolved,
+    SlackUpdated,
+    SlackWriteAhead,
+    SlackChecked(SlackCheck),
+    SlackRecorded(SlackAnswer),
+}
+
+/// Slack の会話の投稿。kuvert から送ったものは記録 ID を持つ（手で書いたものは None）
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlackPost {
+    conversation: Conv,
+    ts: u64,
+    mine: bool,
+    entry: Option<EntryId>,
+    text: String,
+}
+
+/// kuvert が Slack を呼んだ1回
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlackCall {
+    entry: EntryId,
+    kind: ActionKind,
+    resolved_at_send: bool,
+}
+
+/// Slack への送信の様子（SlackMode。run が使うものだけ: 届く・応答が届かない・時間切れ・認証切れ・記録の前に落ちる）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlackMode {
+    Up,
+    Lost,
+    Timeout,
+    AuthRevoked,
+    CrashAfterPost,
+}
+
+/// 外の世界: Slack（decision-queue.qnt の World の Slack の部分）
+#[derive(Clone, Debug)]
+struct Slack {
+    ts: u64,
+    posts: Vec<SlackPost>,
+    reactions: BTreeSet<(String, u64, &'static str)>,
+    gone: BTreeSet<&'static str>,
+    limbo: Vec<SlackRequest>,
+    calls: Vec<SlackCall>,
+}
+
+fn conv_of(c: &SlackConversation) -> Conv {
+    if c == &Conv::Thread.key() {
+        Conv::Thread
+    } else {
+        Conv::Dm
+    }
+}
+
+fn ts_number(t: &SlackTs) -> u64 {
+    t.as_str()
+        .split('.')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+impl Slack {
+    /// Slack に投稿・リアクションが届く（slackLands）
+    fn lands(&mut self, request: &SlackRequest) {
+        let conversation = conv_of(&request.target().conversation);
+        match request.reply() {
+            SlackReply::PostReply(text) => {
+                self.ts += 1;
+                self.posts.push(SlackPost {
+                    conversation,
+                    ts: self.ts,
+                    mine: true,
+                    entry: Some(request.entry_id()),
+                    text: text.as_str().to_string(),
+                });
+            }
+            SlackReply::AddReaction(r) => {
+                self.reactions.insert((
+                    conversation.name().to_string(),
+                    ts_number(&request.target().latest),
+                    r.name(),
+                ));
+            }
+        }
+    }
+
+    /// Slack に、この依頼の投稿・リアクションがあるか（slackHas）
+    fn has(&self, request: &SlackRequest) -> bool {
+        match request.reply() {
+            SlackReply::PostReply(_) => self
+                .posts
+                .iter()
+                .any(|p| p.entry == Some(request.entry_id())),
+            SlackReply::AddReaction(r) => self.reactions.contains(&(
+                conv_of(&request.target().conversation).name().to_string(),
+                ts_number(&request.target().latest),
+                r.name(),
+            )),
+        }
+    }
+
+    fn posts_of(&self, entry: EntryId) -> usize {
+        self.posts.iter().filter(|p| p.entry == Some(entry)).count()
+    }
 }
 
 /// 保存される状態・アウトボックス・時計・外の世界・処理の途中の返事（decision-queue.qnt の var）
@@ -336,21 +548,27 @@ struct World {
     now: Timestamp,
     hermes: Hermes,
     in_flight: Option<(ReplyRequest, HermesAnswer)>,
+    slack: Slack,
+    slack_in_flight: Option<(SlackRequest, bool)>,
     note: Note,
+    last_crashed: bool,
 }
 
 impl World {
-    /// init: モックの初期設定。Linear は再認証が必要。Hermes では hm-db が開いている
+    /// init: モックの初期設定。Linear は再認証が必要。Hermes では hm-db が開いている。Slack のスレッドは ts 1 まで
+    /// 項目にしてあり、トークンの持ち主は自分
     fn init() -> World {
         let sources = Sources::default().set(
             Source::Linear,
             Connection::NeedsReauth(Outage {
                 since: Timestamp::from_secs(0),
-                error: "expired".to_string(),
+                problem: token_rejected("expired"),
             }),
         );
         World {
-            db: DecisionQueue::new(all_items(), sources, Settings::default()),
+            db: DecisionQueue::new(all_items(), sources, Settings::default())
+                .with_slack_covered(Conv::Thread.key(), ts(1))
+                .remember_slack_account(slack_me()),
             outbox: Vec::new(),
             now: Timestamp::from_secs(0),
             hermes: Hermes {
@@ -358,7 +576,23 @@ impl World {
                 ..Hermes::default()
             },
             in_flight: None,
+            slack: Slack {
+                ts: 1,
+                posts: vec![SlackPost {
+                    conversation: Conv::Thread,
+                    ts: 1,
+                    mine: false,
+                    entry: None,
+                    text: String::new(),
+                }],
+                reactions: BTreeSet::new(),
+                gone: BTreeSet::new(),
+                limbo: Vec::new(),
+                calls: Vec::new(),
+            },
+            slack_in_flight: None,
             note: Note::Quiet,
+            last_crashed: false,
         }
     }
 
@@ -377,6 +611,7 @@ impl World {
             assert_eq!(self.outbox, before.1, "{e:?} sent events");
         }
         self.note = Note::Quiet;
+        self.last_crashed = false;
         result
     }
 
@@ -429,9 +664,44 @@ impl World {
         self.run(Command::IngestHermes(signal))
     }
 
-    /// 各サービスに反映する: 送る前の判断。送るものがない・もう済んでいる・解消済みなら、ここで終わる
+    /// 取り込む・Slack。キュー・スヌーズ中の項目を新しいメッセージで更新したら補足に残す
+    fn ingest_slack(&mut self, signal: SlackSignal) -> Result<Vec<QueueEvent>, WorkflowError> {
+        let updated = match &signal {
+            SlackSignal::MessageSeen(m) => {
+                matches!(self.db.sources().get(Source::Slack), Connection::Connected)
+                    && self
+                        .db
+                        .slack_covered()
+                        .get(&m.conversation)
+                        .is_none_or(|c| &m.ts > c)
+                    && self
+                        .db
+                        .queue()
+                        .iter()
+                        .chain(self.db.snoozed().iter().map(|s| s.item()))
+                        .any(|i| {
+                            i.source_ref()
+                                .slack()
+                                .is_some_and(|r| r.conversation == m.conversation)
+                        })
+            }
+            SlackSignal::WaitAnswered { .. }
+            | SlackSignal::PollAuthFailed(_)
+            | SlackSignal::PollRateLimited
+            | SlackSignal::PollUnreachable => false,
+        };
+        let result = self.run(Command::IngestSlack(signal));
+        if updated {
+            self.note = Note::SlackUpdated;
+        }
+        result
+    }
+
+    /// 各サービスに反映する: 送る前の判断。送るものがない・もう済んでいる・解消済みなら、ここで終わる。
+    /// Slack は、送りかけていたら確かめ（slackCheck）、送るなら「届いたか分からない」を保存して送る準備をする
     fn reply_send(&mut self, entry: usize, mode: GatewayMode) {
         assert!(self.in_flight.is_none());
+        assert!(self.slack_in_flight.is_none());
         let entry = entry_id(&self.db, entry);
         match decide_reply(&self.db, entry).unwrap() {
             ReplyDecision::NothingToSend => self.note = Note::NothingSent,
@@ -449,6 +719,95 @@ impl World {
                 self.in_flight = Some((request, answer));
                 self.note = Note::Quiet;
             }
+            ReplyDecision::SlackCheckFirst(request) => self.slack_check(request),
+            ReplyDecision::SlackSendNow(saved, request) => {
+                let resolved = self.db.resolved_waits().contains(request.item_id());
+                let (db, events) = saved.into_parts();
+                assert!(events.is_empty());
+                self.db = db;
+                self.slack_in_flight = Some((request, resolved));
+                self.note = Note::SlackWriteAhead;
+            }
+        }
+    }
+
+    /// Slack を読んで確かめ（FindMyPost）、結果を記録する。前提: 時間切れの送信の行方が決まっている
+    fn slack_check(&mut self, request: SlackRequest) {
+        assert!(
+            !self
+                .slack
+                .limbo
+                .iter()
+                .any(|r| r.entry_id() == request.entry_id())
+        );
+        let found = if self.slack.has(&request) {
+            SlackCheck::FoundMine
+        } else {
+            SlackCheck::NotFoundMine
+        };
+        self.run(Command::RecordSlackCheck(request, found)).unwrap();
+        self.note = Note::SlackChecked(found);
+    }
+
+    /// Slack に送り、結果を記録する（slackPost）。落ちる様子では記録しない
+    fn slack_post(&mut self, mode: SlackMode) {
+        let (request, resolved) = self.slack_in_flight.take().unwrap();
+        let gone = self
+            .slack
+            .gone
+            .contains(conv_of(&request.target().conversation).name());
+        let entry = self.db.entry(request.entry_id()).unwrap();
+        let kind = match entry.operation() {
+            Operation::Act { kind, .. } => *kind,
+            Operation::SnoozeUntil { .. } => ActionKind::MarkDone,
+        };
+        let call = SlackCall {
+            entry: request.entry_id(),
+            kind,
+            resolved_at_send: resolved,
+        };
+        let (answer, recorded) = match mode {
+            SlackMode::Up | SlackMode::Lost => {
+                self.slack.calls.push(call);
+                if gone {
+                    (SlackAnswer::SlackTargetGone, true)
+                } else {
+                    self.slack.lands(&request);
+                    let answer = if mode == SlackMode::Up {
+                        SlackAnswer::SlackPosted
+                    } else {
+                        SlackAnswer::SlackOutcomeUnknown
+                    };
+                    (answer, true)
+                }
+            }
+            SlackMode::Timeout => {
+                self.slack.calls.push(call);
+                self.slack.limbo.push(request.clone());
+                (SlackAnswer::SlackOutcomeUnknown, true)
+            }
+            SlackMode::AuthRevoked => {
+                self.slack.calls.push(call);
+                (
+                    SlackAnswer::SlackAuthRejected(token_rejected("token_revoked")),
+                    true,
+                )
+            }
+            SlackMode::CrashAfterPost => {
+                self.slack.calls.push(call);
+                if !gone {
+                    self.slack.lands(&request);
+                }
+                (SlackAnswer::SlackOutcomeUnknown, false)
+            }
+        };
+        if recorded {
+            self.run(Command::RecordSlackReply(request, answer.clone()))
+                .unwrap();
+            self.note = Note::SlackRecorded(answer);
+        } else {
+            self.note = Note::Quiet;
+            self.last_crashed = true;
         }
     }
 
@@ -502,6 +861,57 @@ impl World {
 
     fn advance_clock(&mut self, secs: u64) {
         self.now = self.now.plus_secs(secs);
+    }
+
+    fn pick_reaction(&mut self, item: &str, name: &str) {
+        self.db = kuvert_core::command::change(
+            &self.db,
+            &Change::PickReaction(id(item), name.to_string()),
+        )
+        .into_parts()
+        .0;
+    }
+
+    /// Slack で他の人が投稿する（ts は次の番号）
+    fn slack_others_post(&mut self, c: Conv) {
+        self.slack.ts += 1;
+        self.slack.posts.push(SlackPost {
+            conversation: c,
+            ts: self.slack.ts,
+            mine: false,
+            entry: None,
+            text: String::new(),
+        });
+    }
+
+    /// 自分が Slack で直接答える
+    fn slack_i_answer(&mut self, c: Conv) {
+        self.slack.ts += 1;
+        self.slack.posts.push(SlackPost {
+            conversation: c,
+            ts: self.slack.ts,
+            mine: true,
+            entry: None,
+            text: "by-hand".to_string(),
+        });
+    }
+
+    /// 会話のメッセージ・スレッドが消える
+    fn slack_deleted(&mut self, c: Conv) {
+        self.slack.gone.insert(c.name());
+    }
+
+    /// 時間切れになった送信の行方が決まる
+    fn slack_timeout_settles(&mut self, lands: bool) {
+        let request = self.slack.limbo.remove(0);
+        if lands
+            && !self
+                .slack
+                .gone
+                .contains(conv_of(&request.target().conversation).name())
+        {
+            self.slack.lands(&request);
+        }
     }
 
     fn hermes_raises(&mut self, item: &str) {
@@ -708,9 +1118,36 @@ fn reply_goes_through_preview_grace_and_finalize() {
     assert_eq!(w.entry(0).at(), Timestamp::from_secs(0));
 
     w.reply_send(0, GatewayMode::GatewayUp);
-    assert_eq!(w.note, Note::NothingSent);
+    assert_eq!(w.note, Note::SlackWriteAhead);
     assert!(w.hermes.send_calls.is_empty());
-    assert_eq!(w.entry(0).reflection(), Reflection::NotReflected);
+    assert_eq!(w.entry(0).reflection(), Reflection::Unconfirmed);
+    assert!(w.slack_in_flight.is_some());
+
+    w.slack_post(SlackMode::Up);
+    let entry = entry_id(&w.db, 0);
+    assert_eq!(w.entry(0).reflection(), Reflection::Reflected);
+    assert_eq!(
+        w.slack
+            .posts
+            .iter()
+            .filter(|p| p.entry == Some(entry))
+            .collect::<Vec<_>>(),
+        [&SlackPost {
+            conversation: Conv::Thread,
+            ts: 2,
+            mine: true,
+            entry: Some(entry),
+            text: "draft-a".to_string(),
+        }]
+    );
+    assert_eq!(
+        w.slack.calls,
+        [SlackCall {
+            entry,
+            kind: ActionKind::SendReply,
+            resolved_at_send: false,
+        }]
+    );
 }
 
 /// cancelKeepsItemInQueueTest
@@ -1593,4 +2030,364 @@ fn approval_choices_are_the_agreed_three() {
     .map(|c| c.wire())
     .collect();
     assert_eq!(wires, ["once", "deny", "session"]);
+}
+
+// --- Slack（3 回目） ---
+
+fn dm2() -> Item {
+    kuvert_core::domain::ingest_slack::to_item(&slack_message(Conv::Dm, 2))
+}
+
+/// 3 本で同じ流れ: sl-release に返信を選び、確認を通し、猶予を過ぎて確定する
+fn reply_to_release_and_finalize(w: &mut World) {
+    w.choose("sl-release", ActionKind::SendReply).unwrap();
+    w.answer(ConfirmationAnswer::Proceed).unwrap();
+    w.advance_clock(10);
+    w.run(Command::Finalize).unwrap();
+}
+
+/// slackDmBecomesOneItemThatUpdatesTest
+#[test]
+fn slack_dm_becomes_one_item_that_updates() {
+    let mut w = World::init();
+    w.slack_others_post(Conv::Dm);
+    w.ingest_slack(seen(Conv::Dm, 2)).unwrap();
+    let mut expected = all_items();
+    expected.push(dm2());
+    assert_eq!(w.db.queue(), &expected[..]);
+    assert_eq!(w.outbox, [QueueEvent::ItemIngested(id("sl-dm-2"))]);
+    assert_eq!(w.db.slack_covered().get(&Conv::Dm.key()), Some(&ts(2)));
+
+    let before = w.db.clone();
+    assert_eq!(
+        w.ingest_slack(seen(Conv::Dm, 2)),
+        Err(WorkflowError::IngestSlack(IngestSlackError::AlreadyCovered))
+    );
+    assert_eq!(w.db, before);
+
+    w.propose(
+        "sl-dm-2",
+        suggests(
+            ActionKind::SendReply,
+            SuggestedContent::Reply("ai-reply".into()),
+            note(),
+        ),
+    )
+    .unwrap();
+    w.run(Command::Accept(id("sl-dm-2"))).unwrap();
+    assert!(w.showing().is_some());
+
+    w.slack_others_post(Conv::Dm);
+    w.ingest_slack(seen(Conv::Dm, 3)).unwrap();
+    assert_eq!(w.note, Note::SlackUpdated);
+    let updated =
+        kuvert_core::domain::ingest_slack::with_latest(dm2(), &slack_message(Conv::Dm, 3));
+    let mut expected = all_items();
+    expected.push(updated.clone());
+    assert_eq!(w.db.queue(), &expected[..]);
+    match updated.body() {
+        ItemBody::Thread { messages, .. } => assert_eq!(messages, &vec![line(2), line(3)]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        updated.source_ref().slack().map(|r| &r.latest),
+        Some(&ts(3))
+    );
+    assert_eq!(w.showing(), None);
+    assert_eq!(w.proposal("sl-dm-2"), &ProposalState::NoProposal);
+    assert_eq!(
+        w.outbox,
+        [
+            QueueEvent::ItemIngested(id("sl-dm-2")),
+            QueueEvent::ItemIngested(id("sl-dm-2"))
+        ]
+    );
+}
+
+/// slackReplyIsPostedOnceWhenTheResponseIsLostTest
+#[test]
+fn slack_reply_is_posted_once_when_the_response_is_lost() {
+    let mut w = World::init();
+    reply_to_release_and_finalize(&mut w);
+    let entry = entry_id(&w.db, 0);
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::Lost);
+    assert_eq!(w.entry(0).reflection(), Reflection::Unconfirmed);
+    assert_eq!(w.slack.posts_of(entry), 1);
+
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.note, Note::SlackChecked(SlackCheck::FoundMine));
+    assert_eq!(w.entry(0).reflection(), Reflection::Reflected);
+    assert!(w.slack_in_flight.is_none());
+
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.note, Note::AlreadyHandled);
+    assert_eq!(w.slack.posts_of(entry), 1);
+    assert_eq!(w.slack.calls.len(), 1);
+}
+
+/// slackCrashAfterPostIsCheckedNotResentTest
+#[test]
+fn slack_crash_after_post_is_checked_not_resent() {
+    let mut w = World::init();
+    reply_to_release_and_finalize(&mut w);
+    let entry = entry_id(&w.db, 0);
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::CrashAfterPost);
+    assert!(w.last_crashed);
+    assert_eq!(w.entry(0).reflection(), Reflection::Unconfirmed);
+    assert!(w.slack_in_flight.is_none());
+
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.entry(0).reflection(), Reflection::Reflected);
+    assert_eq!(w.slack.posts_of(entry), 1);
+}
+
+/// slackTimeoutThatNeverLandsIsResentOnceTest
+#[test]
+fn slack_timeout_that_never_lands_is_resent_once() {
+    let mut w = World::init();
+    reply_to_release_and_finalize(&mut w);
+    let entry = entry_id(&w.db, 0);
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::Timeout);
+    assert_eq!(w.entry(0).reflection(), Reflection::Unconfirmed);
+    assert_eq!(w.slack.limbo.len(), 1);
+
+    w.slack_timeout_settles(false);
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.note, Note::SlackChecked(SlackCheck::NotFoundMine));
+    assert_eq!(w.entry(0).reflection(), Reflection::SendFailed);
+
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::Up);
+    assert_eq!(w.entry(0).reflection(), Reflection::Reflected);
+    assert_eq!(w.slack.posts_of(entry), 1);
+    assert_eq!(w.slack.calls.len(), 2);
+}
+
+/// slackAnsweredInSlackLeavesQueueTest
+#[test]
+fn slack_answered_in_slack_leaves_queue() {
+    let mut w = World::init();
+    w.slack_i_answer(Conv::Thread);
+    w.slack_others_post(Conv::Thread);
+    w.ingest_slack(seen(Conv::Thread, 3)).unwrap();
+    let before = w.db.clone();
+    assert_eq!(
+        w.ingest_slack(answered(Conv::Thread, 2)),
+        Err(WorkflowError::IngestSlack(
+            IngestSlackError::NewerMessageWaiting
+        ))
+    );
+    assert_eq!(w.db, before);
+
+    w.slack_i_answer(Conv::Thread);
+    w.ingest_slack(answered(Conv::Thread, 4)).unwrap();
+    assert_eq!(w.queue_ids(), ["cc-migrate", "hm-db", "gm-billing"]);
+    assert_eq!(w.dismissed_ids(), ["sl-release"]);
+    assert_eq!(w.resolved_ids(), ["sl-release"]);
+
+    w.slack_others_post(Conv::Thread);
+    w.ingest_slack(seen(Conv::Thread, 5)).unwrap();
+    let new_item = kuvert_core::domain::ingest_slack::to_item(&slack_message(Conv::Thread, 5));
+    assert_eq!(
+        w.db.queue(),
+        &[permission(), clarify(), bundle(), new_item][..]
+    );
+    assert_eq!(
+        w.outbox,
+        [
+            QueueEvent::ItemIngested(id("sl-release")),
+            QueueEvent::ItemIngested(id("sl-t1-5"))
+        ]
+    );
+}
+
+/// slackAnsweredDuringGraceSendsNothingTest
+#[test]
+fn slack_answered_during_grace_sends_nothing() {
+    let mut w = World::init();
+    w.choose("sl-release", ActionKind::SendReply).unwrap();
+    w.answer(ConfirmationAnswer::Proceed).unwrap();
+    w.slack_i_answer(Conv::Thread);
+    w.ingest_slack(answered(Conv::Thread, 2)).unwrap();
+    assert_eq!(w.resolved_ids(), ["sl-release"]);
+    assert!(w.dismissed_ids().is_empty());
+    assert_eq!(
+        w.pending_operation(),
+        Some(&act(ActionKind::SendReply, reply("draft-a")))
+    );
+
+    w.advance_clock(10);
+    w.run(Command::Finalize).unwrap();
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.note, Note::NotSentResolved);
+    assert_eq!(w.entry(0).reflection(), Reflection::NotAnswerable);
+    assert!(w.slack.calls.is_empty());
+}
+
+/// slackNewMessageDuringGraceTest
+#[test]
+fn slack_new_message_during_grace() {
+    let mut w = World::init();
+    w.choose("sl-release", ActionKind::MarkDone).unwrap();
+    w.slack_others_post(Conv::Thread);
+    let before = w.db.clone();
+    assert_eq!(
+        w.ingest_slack(seen(Conv::Thread, 2)),
+        Err(WorkflowError::IngestSlack(IngestSlackError::SlackItemBusy))
+    );
+    assert_eq!(w.db, before);
+
+    w.advance_clock(10);
+    w.run(Command::Finalize).unwrap();
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.note, Note::NothingSent);
+    assert!(w.slack.calls.is_empty());
+
+    w.ingest_slack(seen(Conv::Thread, 2)).unwrap();
+    let new_item = kuvert_core::domain::ingest_slack::to_item(&slack_message(Conv::Thread, 2));
+    assert_eq!(
+        w.db.queue(),
+        &[permission(), clarify(), bundle(), new_item][..]
+    );
+    assert_eq!(w.finalized_ids(), ["sl-release"]);
+}
+
+/// slackReactionTest
+#[test]
+fn slack_reaction() {
+    let mut w = World::init();
+    let before = w.db.clone();
+    assert_eq!(
+        w.choose("sl-release", ActionKind::React),
+        Err(WorkflowError::ChooseAction(
+            ChooseActionError::NoReactionChosen
+        ))
+    );
+    assert_eq!(w.db, before);
+
+    w.pick_reaction("sl-release", "party_parrot");
+    assert_eq!(
+        w.choose("sl-release", ActionKind::React),
+        Err(WorkflowError::ChooseAction(
+            ChooseActionError::ReactionNotOffered
+        ))
+    );
+
+    w.pick_reaction("sl-release", "eyes");
+    w.choose("sl-release", ActionKind::React).unwrap();
+    assert_eq!(
+        w.showing().map(|s| s.2.clone()),
+        Some(Content::Reaction(SlackReaction::Eyes))
+    );
+
+    w.answer(ConfirmationAnswer::Proceed).unwrap();
+    w.advance_clock(10);
+    w.run(Command::Finalize).unwrap();
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::CrashAfterPost);
+    assert_eq!(w.entry(0).reflection(), Reflection::Unconfirmed);
+    assert_eq!(
+        w.slack.reactions,
+        [("C0EXAMPLE1-t1".to_string(), 1, "eyes")].into()
+    );
+
+    w.reply_send(0, GatewayMode::GatewayUp);
+    assert_eq!(w.note, Note::SlackChecked(SlackCheck::FoundMine));
+    assert_eq!(w.entry(0).reflection(), Reflection::Reflected);
+}
+
+/// slackTokenRevokedTest
+#[test]
+fn slack_token_revoked() {
+    let mut w = World::init();
+    w.ingest_slack(SlackSignal::PollAuthFailed(token_rejected("token_revoked")))
+        .unwrap();
+    assert!(matches!(
+        w.db.sources().get(Source::Slack),
+        Connection::NeedsReauth(o) if o.problem == token_rejected("token_revoked")
+    ));
+    assert_eq!(
+        w.ingest_slack(SlackSignal::PollUnreachable),
+        Err(WorkflowError::IngestSlack(
+            IngestSlackError::SlackNotConnected
+        ))
+    );
+    w.run(Command::Reconnect(
+        Source::Slack,
+        ReauthResult::SlackTokenOf(slack_me()),
+    ))
+    .unwrap();
+    assert_eq!(w.db.sources().get(Source::Slack), &Connection::Connected);
+    assert_eq!(w.outbox, [QueueEvent::SourceReconnected(Source::Slack)]);
+
+    reply_to_release_and_finalize(&mut w);
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::AuthRevoked);
+    assert_eq!(w.entry(0).reflection(), Reflection::SendFailed);
+    assert!(matches!(
+        w.db.sources().get(Source::Slack),
+        Connection::NeedsReauth(o) if o.problem == token_rejected("token_revoked")
+    ));
+    assert_eq!(w.slack.posts.len(), 1);
+}
+
+/// slackReconnectNeedsTheSameAccountTest
+#[test]
+fn slack_reconnect_needs_the_same_account() {
+    let mut w = World::init();
+    let scope = AuthProblem::ScopeMissing("chat:write".to_string());
+    w.ingest_slack(SlackSignal::PollAuthFailed(scope.clone()))
+        .unwrap();
+    assert!(matches!(
+        w.db.sources().get(Source::Slack),
+        Connection::NeedsReauth(o) if o.problem == scope
+    ));
+
+    let before = w.db.clone();
+    assert_eq!(
+        w.run(Command::Reconnect(
+            Source::Slack,
+            ReauthResult::SlackTokenOf(slack_other())
+        )),
+        Err(WorkflowError::Reconnect(
+            ReconnectError::DifferentSlackAccount
+        ))
+    );
+    assert_eq!(w.db, before);
+    assert!(w.outbox.is_empty());
+
+    assert_eq!(
+        w.run(Command::Reconnect(
+            Source::Slack,
+            ReauthResult::ReauthSucceeded
+        )),
+        Err(WorkflowError::Reconnect(ReconnectError::ReauthFailed))
+    );
+    assert_eq!(w.db, before);
+
+    w.run(Command::Reconnect(
+        Source::Slack,
+        ReauthResult::SlackTokenOf(slack_me()),
+    ))
+    .unwrap();
+    assert_eq!(w.db.sources().get(Source::Slack), &Connection::Connected);
+    assert_eq!(w.db.slack_account(), Some(&slack_me()));
+    assert_eq!(w.outbox, [QueueEvent::SourceReconnected(Source::Slack)]);
+}
+
+/// slackDeletedThreadTest
+#[test]
+fn slack_deleted_thread() {
+    let mut w = World::init();
+    reply_to_release_and_finalize(&mut w);
+    w.slack_deleted(Conv::Thread);
+    w.reply_send(0, GatewayMode::GatewayUp);
+    w.slack_post(SlackMode::Up);
+    assert_eq!(w.note, Note::SlackRecorded(SlackAnswer::SlackTargetGone));
+    assert_eq!(w.entry(0).reflection(), Reflection::NotAnswerable);
+    assert_eq!(w.resolved_ids(), ["sl-release"]);
+    assert_eq!(w.slack.posts.len(), 1);
 }

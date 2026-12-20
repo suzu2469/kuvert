@@ -120,6 +120,41 @@ impl Store {
         }
     }
 
+    /// 判断と保存を1つのトランザクションで（各サービスに反映する: 送る前の判断と、記録ごとに同時に送るのは1件だけ
+    /// の印、送る前の記録）。`decide` が保存するものを返したときだけ書く
+    pub fn transact<T>(
+        &mut self,
+        decide: impl FnOnce(&DecisionQueue) -> (Option<Saved>, T),
+    ) -> Result<T, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let body: Option<String> = tx
+            .query_row("SELECT body FROM state WHERE id = 1", [], |r| r.get(0))
+            .optional()?;
+        let db = match body {
+            Some(json) => decode_state(&json)?,
+            None => DecisionQueue::new(Vec::new(), Sources::default(), Settings::default()),
+        };
+        let (saved, out) = decide(&db);
+        if let Some(saved) = saved {
+            let (db, events) = saved.into_parts();
+            tx.execute(
+                "INSERT INTO state (id, body, revision) VALUES (1, ?1, 1)
+                 ON CONFLICT(id) DO UPDATE SET body = excluded.body, revision = revision + 1",
+                params![encode_state(&db)],
+            )?;
+            for event in &events {
+                tx.execute(
+                    "INSERT INTO outbox (event) VALUES (?1)",
+                    params![encode_event(event)],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// 状態を初めに置く（サンプル）。もう状態があれば何もしない
     pub fn seed(&mut self, db: &DecisionQueue) -> Result<(), StoreError> {
         self.conn.execute(

@@ -8,17 +8,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::queue::AuthProblem;
 use crate::domain::queue::{
     ActionKind, AgentAnswers, AuditEntry, Awaiting, Basis, BundledThread, Check, ConfirmDisplay,
     Confirmation, Connection, Content, Correction, DecisionQueue, DestructiveChange, EntryState,
     FinalizedAction, HermesWaitRef, Item, ItemBody, LinearTodo, Message, Notice, Operation, Outage,
     PendingAction, PendingSlot, Preview, Proposal, ProposalFailure, ProposalNote, ProposalState,
-    Question, QueueEvent, Reflection, Settings, SnoozeOption, SnoozedItem, Source, SourceRef,
-    Sources, UnconfirmedDraft,
+    Question, QueueEvent, ReactionPick, Reflection, Settings, SlackAccount, SlackConversation,
+    SlackReaction, SlackThreadRef, SnoozeOption, SnoozedItem, Source, SourceRef, Sources,
+    UnconfirmedDraft,
 };
 use crate::domain::simple_types::{
     CorrectionText, EntryId, Grace, InstructionText, ItemId, LinearCursor, ModelId, ReplyText,
-    Timestamp, UntrustedText, ValidationError,
+    SlackTs, Timestamp, UntrustedText, ValidationError,
 };
 
 /// 状態の JSON の形の版
@@ -180,6 +182,7 @@ enum ContentDto {
     Reply { text: String },
     Answers { answers: Vec<(usize, String)> },
     Instruction { text: String },
+    Reaction { name: String },
 }
 
 impl From<&Content> for ContentDto {
@@ -195,6 +198,9 @@ impl From<&Content> for ContentDto {
             Content::Instruction(t) => ContentDto::Instruction {
                 text: t.as_str().to_string(),
             },
+            Content::Reaction(r) => ContentDto::Reaction {
+                name: r.name().to_string(),
+            },
         }
     }
 }
@@ -209,6 +215,10 @@ impl TryFrom<ContentDto> for Content {
             ContentDto::Instruction { text } => {
                 Content::Instruction(InstructionText::parse(&text)?)
             }
+            ContentDto::Reaction { name } => Content::Reaction(
+                SlackReaction::parse(&name)
+                    .ok_or_else(|| DecodeError(format!("reaction {name}")))?,
+            ),
         })
     }
 }
@@ -394,6 +404,9 @@ enum BodyDto {
     Thread {
         messages: Vec<MessageDto>,
         draft: DraftDto,
+        /// 選んだリアクションの name（なし = まだ選んでいない）
+        #[serde(default)]
+        reaction: Option<String>,
     },
     Clarify {
         questions: Vec<QuestionDto>,
@@ -457,9 +470,17 @@ impl From<&ItemBody> for BodyDto {
                 body: t(body),
                 files: files.clone(),
             },
-            ItemBody::Thread { messages, draft } => BodyDto::Thread {
+            ItemBody::Thread {
+                messages,
+                draft,
+                reaction,
+            } => BodyDto::Thread {
                 messages: messages_dto(messages),
                 draft: draft.into(),
+                reaction: match reaction {
+                    ReactionPick::NoReactionPicked => None,
+                    ReactionPick::ReactionPicked(name) => Some(name.clone()),
+                },
             },
             ItemBody::Clarify { questions } => BodyDto::Clarify {
                 questions: questions
@@ -527,9 +548,15 @@ impl From<BodyDto> for ItemBody {
                 body: u(body),
                 files,
             },
-            BodyDto::Thread { messages, draft } => ItemBody::Thread {
+            BodyDto::Thread {
+                messages,
+                draft,
+                reaction,
+            } => ItemBody::Thread {
                 messages: messages_of(messages),
                 draft: draft.into(),
+                reaction: reaction
+                    .map_or(ReactionPick::NoReactionPicked, ReactionPick::ReactionPicked),
             },
             BodyDto::Clarify { questions } => ItemBody::Clarify {
                 questions: questions
@@ -611,6 +638,13 @@ enum SourceRefDto {
         notification_id: String,
         url: Option<String>,
     },
+    Slack {
+        channel: String,
+        thread_ts: Option<String>,
+        latest: String,
+        label: String,
+        permalink: String,
+    },
     Other,
 }
 
@@ -656,15 +690,27 @@ impl From<&SourceRef> for SourceRefDto {
                 notification_id: notification_id.clone(),
                 url: url.clone(),
             },
+            SourceRef::Slack(s) => SourceRefDto::Slack {
+                channel: s.conversation.channel.clone(),
+                thread_ts: s
+                    .conversation
+                    .thread_ts
+                    .as_ref()
+                    .map(|t| t.as_str().to_string()),
+                latest: s.latest.as_str().to_string(),
+                label: s.label.clone(),
+                permalink: s.permalink.clone(),
+            },
             SourceRef::Other => SourceRefDto::Other,
         }
     }
 }
 
-impl From<SourceRefDto> for SourceRef {
-    fn from(r: SourceRefDto) -> SourceRef {
+impl TryFrom<SourceRefDto> for SourceRef {
+    type Error = DecodeError;
+    fn try_from(r: SourceRefDto) -> Result<SourceRef, DecodeError> {
         let hermes = |session_id, wait| SourceRef::Hermes { session_id, wait };
-        match r {
+        Ok(match r {
             SourceRefDto::HermesApproval {
                 session,
                 prompt_id,
@@ -702,8 +748,23 @@ impl From<SourceRefDto> for SourceRef {
                 notification_id,
                 url,
             },
+            SourceRefDto::Slack {
+                channel,
+                thread_ts,
+                latest,
+                label,
+                permalink,
+            } => SourceRef::Slack(SlackThreadRef {
+                conversation: SlackConversation {
+                    channel,
+                    thread_ts: thread_ts.as_deref().map(SlackTs::parse).transpose()?,
+                },
+                latest: SlackTs::parse(&latest)?,
+                label,
+                permalink,
+            }),
             SourceRefDto::Other => SourceRef::Other,
-        }
+        })
     }
 }
 
@@ -748,7 +809,7 @@ impl TryFrom<ItemDto> for Item {
                 .map(DestructiveChange::parse)
                 .transpose()?,
             body: i.body.into(),
-            source_ref: i.source_ref.into(),
+            source_ref: i.source_ref.try_into()?,
             skipped: i.skipped,
         })
     }
@@ -888,6 +949,7 @@ enum ReflectionDto {
     Reflected,
     SendFailed,
     NotAnswerable,
+    Unconfirmed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -926,9 +988,18 @@ struct DbDto {
     resolved_waits: Vec<String>,
     proposals: Vec<(String, ProposalStateDto)>,
     linear_cursor: Option<u64>,
+    /// Slack の会話のカーソル（チャンネル、スレッドの親の ts、どの ts まで）
+    #[serde(default)]
+    slack_covered: Vec<(String, Option<String>, String)>,
     log: Vec<EntryDto>,
-    /// 再認証が必要なソース（いつから、理由）
+    /// 再認証が必要なソース（いつから、無効と言われたトークン・キーのコード）
     needs_reauth: Vec<(SourceDto, u64, String)>,
+    /// 再認証が必要なソースのうち、権限が足りないもの（足りない権限の名前）
+    #[serde(default)]
+    missing_scopes: Vec<(SourceDto, String)>,
+    /// Slack のトークンの持ち主（ワークスペースの ID、ユーザーの ID、ワークスペースの名前、ユーザーの名前）
+    #[serde(default)]
+    slack_account: Option<(String, String, String, String)>,
     settings: SettingsDto,
 }
 
@@ -1002,16 +1073,50 @@ impl From<&DecisionQueue> for DbDto {
                 })
                 .collect(),
             linear_cursor: db.linear_cursor.map(|c| c.updated_at().millis()),
+            slack_covered: db
+                .slack_covered
+                .iter()
+                .map(|(c, ts)| {
+                    (
+                        c.channel.clone(),
+                        c.thread_ts.as_ref().map(|t| t.as_str().to_string()),
+                        ts.as_str().to_string(),
+                    )
+                })
+                .collect(),
             log: db.log.iter().map(entry_dto).collect(),
             needs_reauth: Source::ALL
                 .into_iter()
                 .filter_map(|s| match db.sources.get(s) {
                     Connection::Connected => None,
-                    Connection::NeedsReauth(o) => {
-                        Some((s.into(), o.since.millis(), o.error.clone()))
-                    }
+                    Connection::NeedsReauth(o) => Some((
+                        s.into(),
+                        o.since.millis(),
+                        match &o.problem {
+                            AuthProblem::TokenRejected(code) => code.clone(),
+                            AuthProblem::ScopeMissing(_) => "missing_scope".to_string(),
+                        },
+                    )),
                 })
                 .collect(),
+            missing_scopes: Source::ALL
+                .into_iter()
+                .filter_map(|s| match db.sources.get(s) {
+                    Connection::NeedsReauth(Outage {
+                        problem: AuthProblem::ScopeMissing(scope),
+                        ..
+                    }) => Some((s.into(), scope.clone())),
+                    Connection::Connected | Connection::NeedsReauth(_) => None,
+                })
+                .collect(),
+            slack_account: db.slack_account.as_ref().map(|a| {
+                (
+                    a.team_id.clone(),
+                    a.user_id.clone(),
+                    a.team_name.clone(),
+                    a.user_name.clone(),
+                )
+            }),
             settings: SettingsDto {
                 confirm_agent: db.settings.confirm_agent,
                 confirm_housekeeping: db.settings.confirm_housekeeping,
@@ -1044,6 +1149,7 @@ fn entry_dto(e: &AuditEntry) -> EntryDto {
             Reflection::Reflected => ReflectionDto::Reflected,
             Reflection::SendFailed => ReflectionDto::SendFailed,
             Reflection::NotAnswerable => ReflectionDto::NotAnswerable,
+            Reflection::Unconfirmed => ReflectionDto::Unconfirmed,
         },
         at: e.at.millis(),
         ends_at: e.ends_at.millis(),
@@ -1055,7 +1161,7 @@ fn entry_of(e: EntryDto) -> Result<AuditEntry, DecodeError> {
         id: EntryId::next_after(e.id),
         item_id: id(&e.item)?,
         source: e.source.into(),
-        source_ref: e.source_ref.into(),
+        source_ref: e.source_ref.try_into()?,
         operation: e.operation.try_into()?,
         state: match e.state {
             EntryStateDto::Pending => EntryState::Pending,
@@ -1072,6 +1178,7 @@ fn entry_of(e: EntryDto) -> Result<AuditEntry, DecodeError> {
             ReflectionDto::Reflected => Reflection::Reflected,
             ReflectionDto::SendFailed => Reflection::SendFailed,
             ReflectionDto::NotAnswerable => Reflection::NotAnswerable,
+            ReflectionDto::Unconfirmed => Reflection::Unconfirmed,
         },
         at: ts(e.at),
         ends_at: ts(e.ends_at),
@@ -1087,18 +1194,41 @@ impl TryFrom<DbDto> for DecisionQueue {
         let items = |v: Vec<ItemDto>| -> Result<Vec<Item>, DecodeError> {
             v.into_iter().map(Item::try_from).collect()
         };
+        let scopes: BTreeMap<Source, String> = d
+            .missing_scopes
+            .into_iter()
+            .map(|(s, scope)| (Source::from(s), scope))
+            .collect();
         let sources =
             d.needs_reauth
                 .into_iter()
-                .fold(Sources::default(), |acc, (s, since, error)| {
+                .fold(Sources::default(), |acc, (s, since, code)| {
+                    let source = Source::from(s);
+                    let problem = match scopes.get(&source) {
+                        Some(scope) => AuthProblem::ScopeMissing(scope.clone()),
+                        None => AuthProblem::TokenRejected(code),
+                    };
                     acc.set(
-                        s.into(),
+                        source,
                         Connection::NeedsReauth(Outage {
                             since: ts(since),
-                            error,
+                            problem,
                         }),
                     )
                 });
+        let slack_covered = d
+            .slack_covered
+            .into_iter()
+            .map(|(channel, thread_ts, covered)| {
+                Ok((
+                    SlackConversation {
+                        channel,
+                        thread_ts: thread_ts.as_deref().map(SlackTs::parse).transpose()?,
+                    },
+                    SlackTs::parse(&covered)?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, DecodeError>>()?;
         let proposals = d
             .proposals
             .into_iter()
@@ -1173,8 +1303,17 @@ impl TryFrom<DbDto> for DecisionQueue {
                 .collect::<Result<BTreeSet<_>, _>>()?,
             proposals,
             linear_cursor: d.linear_cursor.map(|c| LinearCursor::at(ts(c))),
+            slack_covered,
             log: d.log.into_iter().map(entry_of).collect::<Result<_, _>>()?,
             sources,
+            slack_account: d
+                .slack_account
+                .map(|(team_id, user_id, team_name, user_name)| SlackAccount {
+                    team_id,
+                    user_id,
+                    team_name,
+                    user_name,
+                }),
             settings: Settings::new(
                 d.settings.confirm_agent,
                 d.settings.confirm_housekeeping,

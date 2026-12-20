@@ -7,12 +7,14 @@
 //! （README の「Rust への対応」）。下書きはスレッド・メール・完了報告・停止、質問はエージェントの質問だけが持つ。
 //! ソースの参照（SourceRef）は、仕様の HermesSession のほかに、返事に要る Hermes の prompt_id・世代・qid と、
 //! Linear の通知 ID・URL を持つ（queue.qnt の注記のとおり infrastructure が使う。判断はセッションだけを見る）。
+//! Slack の参照は仕様の SlackThreadRef と同じ形（会話 = チャンネルとスレッドの親の ts）。
+//! 画面に出すだけのもの（メッセージの表示、会話の名前、リンク、再認証の理由、Slack の持ち主の名前）は、どの判断も読まない。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::simple_types::{
     CorrectionText, EntryId, Grace, InstructionText, ItemId, LinearCursor, ModelId, Percent,
-    ReplyText, Timestamp, UntrustedText, ValidationError,
+    ReplyText, SlackTs, Timestamp, UntrustedText, ValidationError,
 };
 
 // =====================================================================
@@ -157,6 +159,57 @@ pub struct Message {
     pub text: UntrustedText,
 }
 
+/// 選べるリアクション（SLACK_REACTIONS）。✅ 済み、👀 見ます、👍 了解、🙏 ありがとう（合意 C4）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlackReaction {
+    WhiteCheckMark,
+    Eyes,
+    PlusOne,
+    Pray,
+}
+
+impl SlackReaction {
+    pub const ALL: [SlackReaction; 4] = [
+        SlackReaction::WhiteCheckMark,
+        SlackReaction::Eyes,
+        SlackReaction::PlusOne,
+        SlackReaction::Pray,
+    ];
+
+    /// Slack の絵文字の name（reactions.add の name）
+    pub const fn name(self) -> &'static str {
+        match self {
+            SlackReaction::WhiteCheckMark => "white_check_mark",
+            SlackReaction::Eyes => "eyes",
+            SlackReaction::PlusOne => "+1",
+            SlackReaction::Pray => "pray",
+        }
+    }
+
+    /// 画面に出す絵文字
+    pub const fn emoji(self) -> &'static str {
+        match self {
+            SlackReaction::WhiteCheckMark => "✅",
+            SlackReaction::Eyes => "👀",
+            SlackReaction::PlusOne => "👍",
+            SlackReaction::Pray => "🙏",
+        }
+    }
+
+    /// 選べる集合に入っている name だけ（SLACK_REACTIONS.contains）
+    pub fn parse(name: &str) -> Option<SlackReaction> {
+        SlackReaction::ALL.into_iter().find(|r| r.name() == name)
+    }
+}
+
+/// 選んだリアクション（ReactionPick）= まだ選んでいない OR 選んだ絵文字の name。下書きと同じく、確定まで外に何も
+/// 出ない入力。選べる集合に入っているかは、操作を選ぶ（build_content）が確かめる
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReactionPick {
+    NoReactionPicked,
+    ReactionPicked(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
@@ -184,6 +237,7 @@ pub enum ItemBody {
     Thread {
         messages: Vec<Message>,
         draft: UnconfirmedDraft,
+        reaction: ReactionPick,
     },
     Clarify {
         questions: Vec<Question>,
@@ -272,13 +326,33 @@ pub enum HermesWaitRef {
     Turn { turn_id: String },
 }
 
-/// ソースの参照（SourceRef）= Hermes のセッションと待ち OR Linear の通知 OR それ以外
+/// Slack の会話（SlackConversation）。返信の行き先: チャンネル（DM も）と、スレッドの親の ts（なければスレッドでない）。
+/// DM はスレッドでなければその DM へ返す（合意 C4）。仕様の conversation（1つの文字列）
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SlackConversation {
+    pub channel: String,
+    pub thread_ts: Option<SlackTs>,
+}
+
+/// Slack の会話の参照（SlackThreadRef）。latest は、この項目が見た他の人の最新のメッセージの ts（リアクションは
+/// このメッセージに付ける。確かめもここから読む）。label（#チャンネル、または DM の相手の名前）と permalink（最新の
+/// メッセージの「Slack で開く」）は表示だけ
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackThreadRef {
+    pub conversation: SlackConversation,
+    pub latest: SlackTs,
+    pub label: String,
+    pub permalink: String,
+}
+
+/// ソースの参照（SourceRef）= Hermes のセッションと待ち OR Slack の会話 OR Linear の通知 OR それ以外
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceRef {
     Hermes {
         session_id: String,
         wait: HermesWaitRef,
     },
+    Slack(SlackThreadRef),
     Linear {
         notification_id: String,
         url: Option<String>,
@@ -291,7 +365,15 @@ impl SourceRef {
     pub fn hermes_session(&self) -> Option<&str> {
         match self {
             SourceRef::Hermes { session_id, .. } => Some(session_id),
-            SourceRef::Linear { .. } | SourceRef::Other => None,
+            SourceRef::Slack(_) | SourceRef::Linear { .. } | SourceRef::Other => None,
+        }
+    }
+
+    /// Slack の会話の参照（仕様の SlackThread）
+    pub fn slack(&self) -> Option<&SlackThreadRef> {
+        match self {
+            SourceRef::Slack(r) => Some(r),
+            SourceRef::Hermes { .. } | SourceRef::Linear { .. } | SourceRef::Other => None,
         }
     }
 }
@@ -419,12 +501,99 @@ impl Item {
         }
     }
 
+    /// 選んだリアクション（リアクションを選べるスレッドだけが持つ。ほかは「まだ選んでいない」）
+    pub fn reaction(&self) -> &ReactionPick {
+        const NONE: &ReactionPick = &ReactionPick::NoReactionPicked;
+        match &self.body {
+            ItemBody::Thread { reaction, .. } => reaction,
+            ItemBody::Permission { .. }
+            | ItemBody::Review { .. }
+            | ItemBody::Clarify { .. }
+            | ItemBody::Mail { .. }
+            | ItemBody::Issue { .. }
+            | ItemBody::Ci { .. }
+            | ItemBody::MergeReady { .. }
+            | ItemBody::Bundle { .. }
+            | ItemBody::TurnEnded { .. }
+            | ItemBody::AgentStopped { .. } => NONE,
+        }
+    }
+
+    /// リアクションを選んだ項目（スレッドでなければそのまま）
+    fn with_reaction(self, name: String) -> Item {
+        let body = match self.body {
+            ItemBody::Thread {
+                messages, draft, ..
+            } => ItemBody::Thread {
+                messages,
+                draft,
+                reaction: ReactionPick::ReactionPicked(name),
+            },
+            other @ (ItemBody::Permission { .. }
+            | ItemBody::Review { .. }
+            | ItemBody::Clarify { .. }
+            | ItemBody::Mail { .. }
+            | ItemBody::Issue { .. }
+            | ItemBody::Ci { .. }
+            | ItemBody::MergeReady { .. }
+            | ItemBody::Bundle { .. }
+            | ItemBody::TurnEnded { .. }
+            | ItemBody::AgentStopped { .. }) => other,
+        };
+        Item { body, ..self }
+    }
+
+    /// Slack の項目が新しいメッセージを見たことにする（取り込む・Slack の withLatest）。参照を新しくし、メッセージの
+    /// 表示を足し、見出しの送り手とリンクを新しくする。下書き・選んだリアクション・後回し・届いた時刻はそのまま
+    pub(crate) fn with_latest(self, reference: SlackThreadRef, line: Message) -> Item {
+        let body = match self.body {
+            ItemBody::Thread {
+                mut messages,
+                draft,
+                reaction,
+            } => {
+                messages.push(line.clone());
+                ItemBody::Thread {
+                    messages,
+                    draft,
+                    reaction,
+                }
+            }
+            other @ (ItemBody::Permission { .. }
+            | ItemBody::Review { .. }
+            | ItemBody::Clarify { .. }
+            | ItemBody::Mail { .. }
+            | ItemBody::Issue { .. }
+            | ItemBody::Ci { .. }
+            | ItemBody::MergeReady { .. }
+            | ItemBody::Bundle { .. }
+            | ItemBody::TurnEnded { .. }
+            | ItemBody::AgentStopped { .. }) => other,
+        };
+        let notice = Notice {
+            who: line.from,
+            url: Some(reference.permalink.clone()).filter(|u| !u.is_empty()),
+            ..self.notice
+        };
+        Item {
+            body,
+            notice,
+            source_ref: SourceRef::Slack(reference),
+            ..self
+        }
+    }
+
     /// 下書きを直した項目（下書きのない種類はそのまま）
     fn with_draft(self, text: String) -> Item {
         let body = match self.body {
-            ItemBody::Thread { messages, draft } => ItemBody::Thread {
+            ItemBody::Thread {
+                messages,
+                draft,
+                reaction,
+            } => ItemBody::Thread {
                 messages,
                 draft: draft.edited(text),
+                reaction,
             },
             ItemBody::Mail { messages, draft } => ItemBody::Mail {
                 messages,
@@ -543,12 +712,14 @@ impl AgentAnswers {
 }
 
 /// 操作の中身（Content）= なし OR 返信の本文 OR エージェントへの回答 OR エージェントへの次の指示
+///   OR リアクションの絵文字（選べる集合の中だけ）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Content {
     NoContent,
     ReplyBody(ReplyText),
     AgentAnswers(AgentAnswers),
     Instruction(InstructionText),
+    Reaction(SlackReaction),
 }
 
 /// スヌーズの選択肢（SnoozeOption）
@@ -968,14 +1139,16 @@ pub enum Confirmation {
 }
 
 /// 外部への反映（Reflection）= まだ（反映しない操作もこのまま）OR 届いた OR 送れなかった（再送できる）
-///   OR 答えられなかった（Hermes 側で解消済み）。「届いた」は、各サービスに反映する（apply_to_source）が、
-///   送信が受け付けられた後にだけ書く
+///   OR 答えられなかった（Hermes 側・Slack 側で解消済み、行き先がない）
+///   OR 届いたか分からない（Slack に送り始めた。送り直す前に Slack を読んで確かめる）。「届いた」は、各サービスに
+///   反映する（apply_to_source）が、送信が受け付けられた後にだけ書く
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reflection {
     NotReflected,
     Reflected,
     SendFailed,
     NotAnswerable,
+    Unconfirmed,
 }
 
 /// 監査ログの記録（AuditEntry）
@@ -1031,18 +1204,43 @@ impl AuditEntry {
     }
 }
 
+/// 再認証が必要な理由（AuthProblem）= トークン・キーが無効（そのコード）OR 権限が足りない（足りない権限の名前）。
+/// 画面に出すだけ（合意 C8）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthProblem {
+    TokenRejected(String),
+    ScopeMissing(String),
+}
+
 /// 再認証が必要になった時刻と理由（表示だけに使う）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outage {
     pub since: Timestamp,
-    pub error: String,
+    pub problem: AuthProblem,
 }
 
-/// ソースの接続（Connection）= 接続済み OR 再認証が必要
+/// ソースの接続（Connection）= 接続済み OR 再認証が必要（いつから、理由）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
     Connected,
     NeedsReauth(Outage),
+}
+
+/// Slack のトークンの持ち主（SlackAccount）。ワークスペースとユーザーの ID（auth.test）。名前は表示だけで、
+/// 同じ持ち主かは ID だけで比べる
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackAccount {
+    pub team_id: String,
+    pub user_id: String,
+    pub team_name: String,
+    pub user_name: String,
+}
+
+impl SlackAccount {
+    /// 同じワークスペース・同じユーザーか（仕様の `account == owner`）
+    pub fn same_owner(&self, other: &SlackAccount) -> bool {
+        self.team_id == other.team_id && self.user_id == other.user_id
+    }
 }
 
 /// ソースごとの接続
@@ -1143,8 +1341,12 @@ pub struct DecisionQueue {
     pub(crate) proposals: BTreeMap<ItemId, ProposalState>,
     /// Linear の読み取りのカーソル（なし = まだ読んでいない）
     pub(crate) linear_cursor: Option<LinearCursor>,
+    /// Slack の会話ごとに、どの ts までの他の人のメッセージを項目にしたか（会話のカーソル。kuvert の中だけにある）
+    pub(crate) slack_covered: BTreeMap<SlackConversation, SlackTs>,
     pub(crate) log: Vec<AuditEntry>,
     pub(crate) sources: Sources,
+    /// Slack のトークンの持ち主（なし = まだトークンを貼っていない。再接続は同じ持ち主のときだけ通す）
+    pub(crate) slack_account: Option<SlackAccount>,
     pub(crate) settings: Settings,
 }
 
@@ -1161,8 +1363,10 @@ impl DecisionQueue {
             resolved_waits: BTreeSet::new(),
             proposals: BTreeMap::new(),
             linear_cursor: None,
+            slack_covered: BTreeMap::new(),
             log: Vec::new(),
             sources,
+            slack_account: None,
             settings,
         }
     }
@@ -1193,6 +1397,12 @@ impl DecisionQueue {
     }
     pub fn linear_cursor(&self) -> Option<LinearCursor> {
         self.linear_cursor
+    }
+    pub fn slack_covered(&self) -> &BTreeMap<SlackConversation, SlackTs> {
+        &self.slack_covered
+    }
+    pub fn slack_account(&self) -> Option<&SlackAccount> {
+        self.slack_account.as_ref()
     }
     pub fn log(&self) -> &[AuditEntry] {
         &self.log
@@ -1257,6 +1467,36 @@ impl DecisionQueue {
         DecisionQueue { settings, ..self }
     }
 
+    /// 利用者がリアクションの絵文字を選ぶ（キューにあり、リアクションを選べる項目だけ。仕様の pickReaction）
+    pub fn pick_reaction(self, id: &ItemId, name: String) -> DecisionQueue {
+        match self.find_in_queue(id) {
+            Some(item) if actions_for(item.kind()).contains(&ActionKind::React) => {
+                self.update_queued(id, |item| item.with_reaction(name))
+            }
+            Some(_) | None => self,
+        }
+    }
+
+    /// Slack にトークンを貼った（設定。ワークフローではない）: まだ持ち主を知らなければ覚える。知っていれば変えない
+    /// （別の持ち主に変えるのは、トークンを消してから。再接続は reconnect_source が同じ持ち主だけを通す）
+    pub fn remember_slack_account(self, account: SlackAccount) -> DecisionQueue {
+        match self.slack_account {
+            Some(_) => self,
+            None => DecisionQueue {
+                slack_account: Some(account),
+                ..self
+            },
+        }
+    }
+
+    /// Slack のトークンを消した（設定）: 持ち主を忘れる
+    pub fn forget_slack_account(self) -> DecisionQueue {
+        DecisionQueue {
+            slack_account: None,
+            ..self
+        }
+    }
+
     fn update_queued(self, id: &ItemId, f: impl FnOnce(Item) -> Item) -> DecisionQueue {
         match index_of(&self.queue, id) {
             None => self,
@@ -1293,6 +1533,34 @@ impl DecisionQueue {
             linear_cursor: cursor,
             ..self
         }
+    }
+
+    /// 会話のカーソルを置く（取り込む・Slack。初期設定とテストにも使う）
+    pub fn with_slack_covered(self, conversation: SlackConversation, ts: SlackTs) -> DecisionQueue {
+        let mut slack_covered = self.slack_covered;
+        slack_covered.insert(conversation, ts);
+        DecisionQueue {
+            slack_covered,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_slack_account(self, slack_account: Option<SlackAccount>) -> DecisionQueue {
+        DecisionQueue {
+            slack_account,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_proposals(
+        self,
+        proposals: BTreeMap<ItemId, ProposalState>,
+    ) -> DecisionQueue {
+        DecisionQueue { proposals, ..self }
+    }
+
+    pub(crate) fn with_snoozed(self, snoozed: Vec<SnoozedItem>) -> DecisionQueue {
+        DecisionQueue { snoozed, ..self }
     }
 
     pub(crate) fn with_reflection(self, id: EntryId, reflection: Reflection) -> DecisionQueue {
@@ -1512,10 +1780,13 @@ pub enum SuggestedContent {
     Instruction(String),
     /// 質問の番号 → 回答
     Answers(Vec<(usize, String)>),
+    /// リアクションの絵文字の name
+    Reaction(String),
 }
 
 /// 操作の中身が、操作の種類に合っているか（ContentFits）。合えば型付きの中身にする。送信と次の指示は空でない文、
-/// 回答は選択肢の質問すべての答え（質問の番号の範囲の中だけ）、それ以外は中身なし。AI の提案を型付きにするときに使う
+/// 回答は選択肢の質問すべての答え（質問の番号の範囲の中だけ）、リアクションは選べる絵文字の1つ、それ以外は中身なし。
+/// AI の提案を型付きにするときに使う
 pub fn content_fits(
     target: &Item,
     kind: ActionKind,
@@ -1526,7 +1797,8 @@ pub fn content_fits(
             SuggestedContent::Reply(text) => ReplyText::parse(text).ok().map(Content::ReplyBody),
             SuggestedContent::NoContent
             | SuggestedContent::Instruction(_)
-            | SuggestedContent::Answers(_) => None,
+            | SuggestedContent::Answers(_)
+            | SuggestedContent::Reaction(_) => None,
         },
         ActionKind::SendInstruction => match content {
             SuggestedContent::Instruction(text) => {
@@ -1534,7 +1806,8 @@ pub fn content_fits(
             }
             SuggestedContent::NoContent
             | SuggestedContent::Reply(_)
-            | SuggestedContent::Answers(_) => None,
+            | SuggestedContent::Answers(_)
+            | SuggestedContent::Reaction(_) => None,
         },
         ActionKind::AnswerAgent => match content {
             SuggestedContent::Answers(answers) => {
@@ -1549,11 +1822,18 @@ pub fn content_fits(
             }
             SuggestedContent::NoContent
             | SuggestedContent::Reply(_)
-            | SuggestedContent::Instruction(_) => None,
+            | SuggestedContent::Instruction(_)
+            | SuggestedContent::Reaction(_) => None,
+        },
+        ActionKind::React => match content {
+            SuggestedContent::Reaction(name) => SlackReaction::parse(name).map(Content::Reaction),
+            SuggestedContent::NoContent
+            | SuggestedContent::Reply(_)
+            | SuggestedContent::Instruction(_)
+            | SuggestedContent::Answers(_) => None,
         },
         ActionKind::Approve
         | ActionKind::Merge
-        | ActionKind::React
         | ActionKind::Allow
         | ActionKind::Deny
         | ActionKind::AllowForSession
@@ -1564,7 +1844,8 @@ pub fn content_fits(
             SuggestedContent::NoContent => Some(Content::NoContent),
             SuggestedContent::Reply(_)
             | SuggestedContent::Instruction(_)
-            | SuggestedContent::Answers(_) => None,
+            | SuggestedContent::Answers(_)
+            | SuggestedContent::Reaction(_) => None,
         },
     }
 }

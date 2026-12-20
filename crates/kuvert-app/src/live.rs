@@ -5,7 +5,7 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use kuvert_core::display::button_text;
+use kuvert_core::display::{auth_problem_text, button_text};
 use kuvert_core::domain::queue::{
     ActionKind, Connection, Content, Item, LinearTodo, ProposalState, Source, proposal_of,
 };
@@ -37,6 +37,7 @@ fn content_lines(item: &Item, content: &Content) -> Vec<String> {
                 None => c.clone(),
             })
             .collect(),
+        Content::Reaction(r) => vec![format!("{} {}", r.emoji(), r.name())],
     }
 }
 
@@ -285,7 +286,7 @@ impl Kuvert {
         }))
     }
 
-    /// 送れなかった + 再試行, above the queue while any Hermes reply failed.
+    /// 送れなかった + 再試行, above the queue while any Hermes or Slack reply failed.
     pub(crate) fn failed_banner(&self, cx: &Context<Self>) -> Option<Div> {
         let failed = self.failed_replies(cx);
         let entry = *failed.first()?;
@@ -307,7 +308,7 @@ impl Kuvert {
                     div()
                         .text_size(px(TEXT_SM))
                         .text_color(p.danger)
-                        .child(format!("Hermes に送れなかった（{} 件）", failed.len())),
+                        .child(format!("送れなかった（{} 件）", failed.len())),
                 )
                 .child(div().flex_1())
                 .child(self.key_button(
@@ -365,18 +366,38 @@ impl Kuvert {
                 let (label, state) = match secret {
                     Secret::AnthropicApiKey => ("Anthropic API キー", link(&st.claude)),
                     Secret::LinearApiKey => ("Linear API キー", link(&st.linear)),
-                    Secret::HermesWebhookSecret | Secret::SlackUserToken => ("", String::new()),
+                    Secret::SlackUserToken => {
+                        let state = match &st.slack {
+                            LinkState::Failing(m) if m == "other-account" => {
+                                "設定済み · 別のワークスペース・ユーザー".to_string()
+                            }
+                            other => link(other),
+                        };
+                        let who = s
+                            .db()
+                            .slack_account()
+                            .map(|a| format!(" · {} · {}", a.team_name, a.user_name))
+                            .unwrap_or_default();
+                        ("Slack ユーザートークン", format!("{state}{who}"))
+                    }
+                    Secret::HermesWebhookSecret => ("", String::new()),
                 };
                 let set = match secret {
                     Secret::AnthropicApiKey => st.anthropic_key,
                     Secret::LinearApiKey => st.linear_key,
-                    Secret::HermesWebhookSecret | Secret::SlackUserToken => false,
+                    Secret::SlackUserToken => st.slack_key,
+                    Secret::HermesWebhookSecret => false,
                 };
-                let reauth = *secret == Secret::LinearApiKey
-                    && matches!(
-                        s.db().sources().get(Source::Linear),
-                        Connection::NeedsReauth(_)
-                    );
+                let source = match secret {
+                    Secret::LinearApiKey => Some(Source::Linear),
+                    Secret::SlackUserToken => Some(Source::Slack),
+                    Secret::AnthropicApiKey | Secret::HermesWebhookSecret => None,
+                };
+                let problem = source.and_then(|src| match s.db().sources().get(src) {
+                    Connection::NeedsReauth(o) => Some((src, auth_problem_text(&o.problem))),
+                    Connection::Connected => None,
+                });
+                let reauth = problem.is_some();
                 row(
                     name(label, Some(state)),
                     div()
@@ -392,11 +413,17 @@ impl Kuvert {
                                 .text_color(p.danger)
                                 .child(icon("alert", 14., p.danger))
                                 .child("再認証が必要")
+                                .children(problem.as_ref().map(|(_, why)| meta(&p, why.clone())))
                         }))
-                        .children(reauth.then(|| {
-                            button("linear-reconnect", &p, Variant::Secondary, false)
-                                .child("再接続")
-                                .on_click(self.on(Msg::Reconnect(Source::Linear), cx))
+                        .children(problem.as_ref().map(|(src, _)| {
+                            button(
+                                SharedString::from(format!("reconnect-key-{}", secret.account())),
+                                &p,
+                                Variant::Secondary,
+                                false,
+                            )
+                            .child("再接続")
+                            .on_click(self.on(Msg::Reconnect(*src), cx))
                         }))
                         .child(div().w(px(260.)).child(Input::new(input)))
                         .child(
