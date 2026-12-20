@@ -22,6 +22,7 @@ pub mod dependencies;
 pub mod finalize_pending_action;
 pub mod ingest_hermes;
 pub mod ingest_linear;
+pub mod ingest_slack;
 pub mod propose_action;
 pub mod queue;
 pub mod reconnect_source;

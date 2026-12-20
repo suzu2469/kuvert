@@ -296,6 +296,9 @@ fn reply_and_meeting_actions_always_ask_and_settings_have_no_rows_for_them() {
         ("gh-88", ActionKind::Merge),
     ] {
         open(&mut s, item);
+        if kind == ActionKind::React {
+            s.pick_reaction("+1");
+        }
         s.choose_action(kind, &now).unwrap();
         assert!(matches!(s.db().awaiting(), Awaiting::Showing(_)), "{item}");
         s.answer_confirmation(ConfirmationAnswer::Cancel, &now)

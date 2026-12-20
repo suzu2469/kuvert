@@ -13,15 +13,18 @@ workflow "ソースに再接続する" =
     入力: ソース
     出力（成功）: ソースに再接続した（SourceReconnected）
     出力（失敗）: もう接続している（AlreadyConnected）OR 再認証が通らなかった（ReauthFailed）
-    保存: ソースの接続の状態と SourceReconnected（まとめて）
+                OR Slack: 貼ったトークンが別の人のもの（DifferentSlackAccount）
+    保存: ソースの接続の状態、Slack のトークンの持ち主と SourceReconnected（まとめて）
 
     // ステップ1
     接続の状態を読み込む
     接続済みなら: もう接続しているで終わる（何も保存しない）
 
     // ステップ2
-    再認証する（Reauthenticate。OAuth、API キーの入れ直し、キーチェーン）
+    再認証する（Reauthenticate。OAuth、API キーの入れ直し、キーチェーン）。答えを確かめる（CheckReauth）
     通らなければ: 再認証が通らなかったで終わる（何も保存しない）
+    Slack: 貼ったトークンの持ち主（auth.test のワークスペースとユーザー）が前と違えば: 別の人のトークンで終わる（何も保存しない）。
+           持ち主の分からない答えは通さない。初めてなら持ち主を覚える
 
     // ステップ3
     接続済みとして保存し、SourceReconnected を出す
@@ -30,7 +33,9 @@ workflow "ソースに再接続する" =
 ## データ
 
 ```
-data ソースの接続（Connection） = 接続済み OR 再認証が必要
+data ソースの接続（Connection） = 接続済み OR 再認証が必要（理由: トークン・キーが無効（そのコード）OR 権限が足りない（足りない権限の名前））
+data Slack のトークンの持ち主（SlackAccount） = ワークスペースの ID AND ユーザーの ID（画面には名前も出す）
+data 再認証の答え（ReauthResult） = 通った OR 通らなかった OR Slack のトークンが通った（その持ち主）
 ```
 
 ## イベントのつながり

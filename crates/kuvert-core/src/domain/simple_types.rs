@@ -14,6 +14,8 @@ pub enum ValidationError {
     Blank(&'static str),
     /// 決まった範囲・選択肢の外
     OutOfRange(&'static str, u64),
+    /// 決まった書き方でない
+    Malformed(&'static str),
 }
 
 impl fmt::Display for ValidationError {
@@ -21,6 +23,7 @@ impl fmt::Display for ValidationError {
         match self {
             ValidationError::Blank(what) => write!(f, "{what} is blank"),
             ValidationError::OutOfRange(what, value) => write!(f, "{what} out of range: {value}"),
+            ValidationError::Malformed(what) => write!(f, "{what} is malformed"),
         }
     }
 }
@@ -262,9 +265,110 @@ impl IdempotencyKey {
     }
 }
 
+/// Slack の ts（SlackTs）。`"秒.連番"`（連番は 6 桁まで）を (秒, 連番) で比べる。`parse` だけが作る。
+/// 仕様（queue.qnt）では会話をまたいで増える整数（比べ方は同じ）
+#[derive(Clone, Debug)]
+pub struct SlackTs {
+    secs: u64,
+    micros: u64,
+    raw: String,
+}
+
+impl SlackTs {
+    pub fn parse(raw: &str) -> Result<SlackTs, ValidationError> {
+        let raw = raw.trim();
+        let (secs, frac) = raw.split_once('.').unwrap_or((raw, ""));
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(secs) || !(frac.is_empty() || (digits(frac) && frac.len() <= 6)) {
+            return Err(ValidationError::Malformed("SlackTs"));
+        }
+        let secs = secs
+            .parse()
+            .map_err(|_| ValidationError::Malformed("SlackTs"))?;
+        let micros = format!("{frac:0<6}")
+            .parse()
+            .map_err(|_| ValidationError::Malformed("SlackTs"))?;
+        Ok(SlackTs {
+            secs,
+            micros,
+            raw: raw.to_string(),
+        })
+    }
+
+    /// どのメッセージよりも新しい ts（会話・メッセージが消えたときの「答えた」の範囲。仕様の十分大きい ts）
+    pub fn after_everything() -> SlackTs {
+        SlackTs {
+            secs: u64::MAX,
+            micros: 999_999,
+            raw: format!("{}.999999", u64::MAX),
+        }
+    }
+
+    /// Slack に渡す文字列（受け取ったまま）
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// 投稿の時刻
+    pub fn at(&self) -> Timestamp {
+        Timestamp::from_millis(
+            self.secs
+                .saturating_mul(1000)
+                .saturating_add(self.micros / 1000),
+        )
+    }
+}
+
+impl PartialEq for SlackTs {
+    fn eq(&self, other: &SlackTs) -> bool {
+        (self.secs, self.micros) == (other.secs, other.micros)
+    }
+}
+
+impl Eq for SlackTs {}
+
+impl std::hash::Hash for SlackTs {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.secs, self.micros).hash(state);
+    }
+}
+
+impl PartialOrd for SlackTs {
+    fn partial_cmp(&self, other: &SlackTs) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SlackTs {
+    fn cmp(&self, other: &SlackTs) -> std::cmp::Ordering {
+        (self.secs, self.micros).cmp(&(other.secs, other.micros))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slack_ts_compares_as_seconds_and_sequence() {
+        let p = |raw: &str| SlackTs::parse(raw).map_err(|e| e.to_string());
+        let (a, b, c, d) = (
+            p("1765774320.000100"),
+            p("1765774320.0001"),
+            p("1765774320.000200"),
+            p("1765774399.000001"),
+        );
+        assert_eq!(a, b);
+        assert!(a < c && c < d && d < Ok(SlackTs::after_everything()));
+        assert_eq!(a.as_ref().map(SlackTs::as_str), Ok("1765774320.000100"));
+        assert_eq!(
+            a.map(|t| t.at()),
+            Ok(Timestamp::from_millis(1_765_774_320_000))
+        );
+        assert!(SlackTs::parse("").is_err());
+        assert!(SlackTs::parse("12.x").is_err());
+        assert!(SlackTs::parse("12.1234567").is_err());
+    }
 
     #[test]
     fn smart_constructors_reject_what_the_spec_rejects() {

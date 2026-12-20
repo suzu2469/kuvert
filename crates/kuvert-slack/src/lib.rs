@@ -60,10 +60,14 @@ pub enum Error {
     /// Any other `ok: false`, with Slack's error code.
     #[error("Slack refused the call ({0})")]
     Api(String),
-    /// No Slack answer: the connection failed or timed out, or an HTTP status other than 2xx and
-    /// 429 came back without a Slack error body.
+    /// The request never reached Slack: the connection could not be made.
     #[error("could not reach Slack: {0}")]
     Transport(String),
+    /// The request may have reached Slack but no answer came back: a timeout after sending, a
+    /// broken answer, or an HTTP status other than 2xx and 429 without a Slack error body (5xx).
+    /// A write may or may not have happened.
+    #[error("no answer from Slack: {0}")]
+    NoAnswer(String),
     /// A 2xx answer this crate cannot read.
     #[error("unexpected response from Slack: {0}")]
     Decode(String),
@@ -169,6 +173,14 @@ pub struct Conversation {
     pub user: Option<String>,
 }
 
+/// One emoji on a message, with the users who added it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Reaction {
+    pub name: String,
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
 /// A message from `conversations.history` or `conversations.replies`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Message {
@@ -186,6 +198,9 @@ pub struct Message {
     pub reply_count: Option<u32>,
     /// Set on a thread parent: the newest reply's `ts`.
     pub latest_reply: Option<String>,
+    /// The emoji on the message (Slack lists at most a sample of the users per emoji).
+    #[serde(default)]
+    pub reactions: Vec<Reaction>,
 }
 
 /// One cursor-paged page. Pass `next_cursor` back to get the next page; `None` on the last one.
@@ -385,16 +400,6 @@ impl Client {
         Ok(wire.permalink)
     }
 
-    /// <https://api.slack.com/methods/conversations.mark> (POST)
-    ///
-    /// Moves the token user's read cursor in `channel` to `ts`.
-    pub async fn mark_read(&self, channel: &str, ts: &str) -> Result<(), Error> {
-        let args = [("channel", channel), ("ts", ts)];
-        self.call::<IgnoredAny>(Verb::Post, "conversations.mark", &args)
-            .await
-            .map(|_| ())
-    }
-
     async fn call<T: DeserializeOwned>(
         &self,
         verb: Verb,
@@ -406,17 +411,19 @@ impl Client {
             Verb::Get => self.http.get(url).query(args),
             Verb::Post => self.http.post(url).form(args),
         };
-        let response = request
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+        let response = request.bearer_auth(&self.token).send().await.map_err(|e| {
+            if e.is_connect() {
+                Error::Transport(e.to_string())
+            } else {
+                Error::NoAnswer(e.to_string())
+            }
+        })?;
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers());
         let body = response
             .bytes()
             .await
-            .map_err(|e| Error::Transport(e.to_string()))?;
+            .map_err(|e| Error::NoAnswer(e.to_string()))?;
         read_response(status, retry_after, &body)
     }
 }
@@ -451,7 +458,7 @@ fn read_response<T: DeserializeOwned>(
     let success = (200..300).contains(&status);
     match serde_json::from_slice::<Envelope>(body) {
         Ok(envelope) if !envelope.ok => Err(refusal(envelope, retry_after)),
-        _ if !success => Err(Error::Transport(format!("Slack answered HTTP {status}"))),
+        _ if !success => Err(Error::NoAnswer(format!("Slack answered HTTP {status}"))),
         Ok(_) => serde_json::from_slice(body).map_err(|e| Error::Decode(e.to_string())),
         Err(e) => Err(Error::Decode(e.to_string())),
     }

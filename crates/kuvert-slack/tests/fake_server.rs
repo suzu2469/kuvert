@@ -11,7 +11,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use kuvert_slack::{
-    AuthInfo, Client, Conversation, ConversationType, Error, Message, Posted, User,
+    AuthInfo, Client, Conversation, ConversationType, Error, Message, Posted, Reaction, User,
 };
 
 const TOKEN: &str = "xoxp-0000-fictional-token";
@@ -349,6 +349,10 @@ async fn history_reads_one_page_after_oldest() {
                 text: "Deploy window moves to Friday. OK?".into(),
                 reply_count: Some(2),
                 latest_reply: Some("1797416200.000600".into()),
+                reactions: vec![Reaction {
+                    name: "eyes".into(),
+                    users: vec!["U0EXAMPLE1".into()],
+                }],
             },
             Message {
                 ts: "1797415000.000300".into(),
@@ -359,6 +363,7 @@ async fn history_reads_one_page_after_oldest() {
                 text: "Deploy *finished* in &lt;3 min&gt;".into(),
                 reply_count: None,
                 latest_reply: None,
+                reactions: Vec::new(),
             },
             Message {
                 ts: "1797414000.000200".into(),
@@ -369,6 +374,7 @@ async fn history_reads_one_page_after_oldest() {
                 text: String::new(),
                 reply_count: None,
                 latest_reply: None,
+                reactions: Vec::new(),
             },
         ]
     );
@@ -529,20 +535,6 @@ async fn permalink_returns_slacks_url() {
     );
 }
 
-#[tokio::test]
-async fn mark_read_moves_the_read_cursor() {
-    let (client, fake) = serve(vec![canned(200, r#"{"ok": true}"#)]).await;
-    client
-        .mark_read("D0EXAMPLE1", "1797413000.000300")
-        .await
-        .unwrap();
-    assert_post(
-        &fake.seen.lock().unwrap()[0],
-        "conversations.mark",
-        &[("channel", "D0EXAMPLE1"), ("ts", "1797413000.000300")],
-    );
-}
-
 /// The error a `conversations.history` call gets for one canned reply.
 async fn history_error(reply: Canned) -> Error {
     let (client, _) = serve_with(vec![reply], Duration::from_millis(300)).await;
@@ -642,26 +634,29 @@ async fn a_rate_limit_carries_retry_after() {
 }
 
 #[tokio::test]
-async fn no_answer_from_slack_is_transport() {
+async fn no_answer_from_slack_is_no_answer_and_no_connection_is_transport() {
     assert!(matches!(
         history_error(canned(503, "<html>upstream unavailable</html>")).await,
-        Error::Transport(_)
+        Error::NoAnswer(_)
     ));
     assert!(matches!(
         history_error(canned(500, "")).await,
-        Error::Transport(_)
+        Error::NoAnswer(_)
     ));
 
     let mut slow = ok("conversations.history.json");
     slow.delay = Duration::from_secs(3);
-    assert!(matches!(history_error(slow).await, Error::Transport(_)));
+    assert!(matches!(history_error(slow).await, Error::NoAnswer(_)));
 
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = closed.local_addr().unwrap();
     drop(closed);
+    // Long enough for Windows to report the refused connection (it retries the SYN for ~2 s).
     let client =
-        Client::with_endpoint(TOKEN, format!("http://{addr}/api"), Duration::from_secs(2)).unwrap();
-    assert!(matches!(client.auth_test().await, Err(Error::Transport(_))));
+        Client::with_endpoint(TOKEN, format!("http://{addr}/api"), Duration::from_secs(15))
+            .unwrap();
+    let refused = client.auth_test().await;
+    assert!(matches!(refused, Err(Error::Transport(_))), "{refused:?}");
 }
 
 #[tokio::test]

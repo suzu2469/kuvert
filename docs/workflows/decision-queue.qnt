@@ -84,18 +84,19 @@ module decisionQueue {
   /// Claude Code の許可の要求。破壊的変更（DROP TABLE 1 件）を含む
   pure val PERMISSION: Item = {
     id: "cc-migrate", source: ClaudeCode, kind: Permission, destructive: true,
-    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked,
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked, messages: [],
   }
   /// Slack のスレッド（会話 C0EXAMPLE1-t1 の、ts 1 のメッセージ）。下書きがある
   pure val THREAD: Item = {
     id: "sl-release", source: Slack, kind: Thread, destructive: false,
-    draft: DraftText("draft-a"), questions: [], answers: Map(), sourceRef: SlackThread({ conversation: "C0EXAMPLE1-t1", latest: 1 }),
-    skipped: false, reaction: NoReactionPicked,
+    draft: DraftText("draft-a"), questions: [], answers: Map(),
+    sourceRef: SlackThread({ conversation: "C0EXAMPLE1-t1", latest: 1, label: "C0EXAMPLE1-t1", permalink: "" }),
+    skipped: false, reaction: NoReactionPicked, messages: [{ from: "other", at: 1, text: "" }],
   }
   /// Gmail の束ねたお知らせ。まとめてアーカイブするだけ（スヌーズできない）
   pure val BUNDLE: Item = {
     id: "gm-billing", source: Gmail, kind: Bundle, destructive: false,
-    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked,
+    draft: NoDraft, questions: [], answers: Map(), sourceRef: OtherRef, skipped: false, reaction: NoReactionPicked, messages: [],
   }
 
   /// Hermes の待ち。hm-db（セッション s2 の質問。選択肢の質問2つと自由に書く質問1つ）は検査の最初からキューにある
@@ -140,8 +141,14 @@ module decisionQueue {
     (SLACK_DM, 1) -> "sl-dm-1", (SLACK_DM, 2) -> "sl-dm-2", (SLACK_DM, 3) -> "sl-dm-3",
     (SLACK_DM, 4) -> "sl-dm-4", (SLACK_DM, 5) -> "sl-dm-5", (SLACK_DM, 6) -> "sl-dm-6",
   )
-  pure def slackMessage(conversation: str, ts: int): IS::SlackMessage =
-    { conversation: conversation, ts: ts, itemId: SLACK_ITEM_IDS.get((conversation, ts)) }
+  /// 表示（送り手・時刻・本文、会話の名前、リンク）は検査では区別しない
+  pure def slackMessage(conversation: str, ts: int): IS::SlackMessage = {
+    conversation: conversation, ts: ts, itemId: SLACK_ITEM_IDS.get((conversation, ts)),
+    line: { from: "other", at: ts, text: "" }, label: conversation, permalink: "",
+  }
+  /// Slack のトークンの持ち主（自分と、別の人）
+  pure val SLACK_ME: SlackAccount = { team: "T0EXAMPLE1", user: "U0EXAMPLE1" }
+  pure val SLACK_OTHER: SlackAccount = { team: "T0EXAMPLE1", user: "U0EXAMPLE2" }
   /// 検査の途中で取り込みうる Slack の項目（sl-release は THREAD として最初からキューにある）
   pure val SLACK_ITEMS: List[Item] =
     SLACK_ITEM_IDS.keys().fold([], (acc, k) => if (SLACK_ITEM_IDS.get(k) == "sl-release") acc else acc.append(IS::toItem(slackMessage(k._1, k._2))))
@@ -207,7 +214,8 @@ module decisionQueue {
     linearCursor: 0,
     slackCovered: Map(SLACK_THREAD -> 1),
     log: [],
-    sources: Map(GitHub -> Connected, Gmail -> Connected, Slack -> Connected, Linear -> NeedsReauth, ClaudeCode -> Connected, Hermes -> Connected),
+    sources: Map(GitHub -> Connected, Gmail -> Connected, Slack -> Connected, Linear -> NeedsReauth(TokenRejected("expired")), ClaudeCode -> Connected, Hermes -> Connected),
+    slackAccount: ConnectedAs(SLACK_ME),
     settings: { confirm: Map(AgentCategory -> false, HousekeepingCategory -> false), grace: 10, model: DEFAULT_MODEL },
   }
 
@@ -608,7 +616,7 @@ module decisionQueue {
         | SlackRefused => { world: called, answer: AS::SlackNotPosted, recorded: true }
         | SlackLost => if (gone) { world: called, answer: AS::SlackTargetGone, recorded: true } else { world: slackLands(called, request), answer: AS::SlackOutcomeUnknown, recorded: true }
         | SlackTimeout => { world: { ...called, slackLimbo: called.slackLimbo.append(request) }, answer: AS::SlackOutcomeUnknown, recorded: true }
-        | SlackAuthRevoked => { world: called, answer: AS::SlackAuthRejected, recorded: true }
+        | SlackAuthRevoked => { world: called, answer: AS::SlackAuthRejected(TokenRejected("token_revoked")), recorded: true }
         | SlackCrashBeforePost => { world: world, answer: AS::SlackOutcomeUnknown, recorded: false }
         | SlackCrashAfterPost => { world: if (gone) called else slackLands(called, request), answer: AS::SlackOutcomeUnknown, recorded: false }
       }
@@ -697,7 +705,7 @@ module decisionQueue {
   action advanceClock(seconds: Time): bool = changeWorld(db, now + seconds, world)
 
   /// ソースの認証が切れる
-  action sourceBreaks(source: Source): bool = changeWorld({ ...db, sources: db.sources.set(source, NeedsReauth) }, now, world)
+  action sourceBreaks(source: Source): bool = changeWorld({ ...db, sources: db.sources.set(source, NeedsReauth(TokenRejected("expired"))) }, now, world)
 
   /// Linear に次の通知が出る
   action linearPublishes: bool = all {
@@ -801,7 +809,7 @@ module decisionQueue {
     runFinalize,
     runWake,
     { nondet source = ALL_SOURCES.oneOf()
-      nondet reauth = Set(RS::ReauthSucceeded, RS::ReauthRejected).oneOf()
+      nondet reauth = Set(RS::ReauthSucceeded, RS::ReauthRejected, RS::SlackTokenOf(SLACK_ME), RS::SlackTokenOf(SLACK_OTHER)).oneOf()
       runReconnect(source, reauth) },
     { nondet id = idsOf(db.queue.select(element => element.draft != NoDraft)).oneOf()
       nondet text = DRAFT_TEXTS.oneOf()
@@ -828,7 +836,7 @@ module decisionQueue {
       nondet page = Set(IL::Fetched(pageOf(fromSeq, toSeq)), IL::Unauthorized, IL::Unreachable).oneOf()
       runIngestLinear(page) },
     linearPublishes,
-    all { db.sources.get(Linear) == NeedsReauth, runReconnect(Linear, RS::ReauthSucceeded) },
+    all { db.sources.get(Linear) != Connected, runReconnect(Linear, RS::ReauthSucceeded) },
     // 取り込む・Hermes: 待ちが始まった（何度でも）、解消された（何度でも）、取り直し
     { nondet id = world.hermesRaised.oneOf()
       runIngestHermes(IH::WaitOpened(hermesWait(id))) },
@@ -905,9 +913,14 @@ module decisionQueue {
     { nondet conversation = SLACK_CONVERSATIONS.oneOf()
       nondet upTo = answerMarks(world, conversation).oneOf()
       runIngestSlack(IS::WaitAnswered({ conversation: conversation, upTo: upTo })) },
-    { nondet signal = Set(IS::PollAuthFailed, IS::PollRateLimited, IS::PollUnreachable).oneOf()
+    { nondet signal = Set(
+        IS::PollAuthFailed(TokenRejected("token_revoked")), IS::PollAuthFailed(ScopeMissing("chat:write")),
+        IS::PollRateLimited, IS::PollUnreachable,
+      ).oneOf()
       runIngestSlack(signal) },
-    all { db.sources.get(Slack) == NeedsReauth, runReconnect(Slack, RS::ReauthSucceeded) },
+    // 再接続: 自分のトークン、または別の人のトークンを貼る
+    { nondet owner = Set(SLACK_ME, SLACK_OTHER).oneOf()
+      all { db.sources.get(Slack) != Connected, runReconnect(Slack, RS::SlackTokenOf(owner)) } },
     { nondet conversation = SLACK_CONVERSATIONS.oneOf()
       slackOthersPost(conversation) },
     { nondet conversation = SLACK_CONVERSATIONS.oneOf()
@@ -1201,6 +1214,10 @@ module decisionQueue {
   invariant slackGetsOnlyRepliesAndReactions =
     world.slackCalls.foldl(true, (ok, c) => ok and c.source == Slack and Set(SendReply, React).contains(c.kind))
 
+  /// 再接続は、Slack のトークンの持ち主を変えない（別の人のトークンを貼っても通さない。別の人として返信しないため。合意 C8）
+  invariant slackReconnectKeepsTheAccount =
+    lastRun == Ran(ReconnectWf) implies (dbBefore.slackAccount == NoSlackAccount or db.slackAccount == dbBefore.slackAccount)
+
   /// 解消された待ちは、キューにもスヌーズ中にも確認ダイアログにもない
   invariant resolvedWaitsLeaveTheQueue =
     db.resolvedWaits.forall(id => and {
@@ -1372,7 +1389,7 @@ module decisionQueue {
   /// Linear の認証が切れていたら、再認証が必要にして読み取りを止める
   observation linearLostAuth = and {
     lastRun == Ran(IngestLinearWf),
-    db.sources.get(Linear) == NeedsReauth,
+    db.sources.get(Linear) != Connected,
     dbBefore.sources.get(Linear) == Connected,
   }
   observation rejectedLinearNotConnected = lastRun == Rejected(IngestLinearFailed(IL::LinearNotConnected))
@@ -1471,7 +1488,7 @@ module decisionQueue {
   /// Slack の認証が切れていたら、再認証が必要にして読み取りを止める
   observation slackLostAuth = and {
     lastRun == Ran(IngestSlackWf),
-    db.sources.get(Slack) == NeedsReauth,
+    db.sources.get(Slack) != Connected,
     dbBefore.sources.get(Slack) == Connected,
   }
   observation rejectedSlackNotConnected = lastRun == Rejected(IngestSlackFailed(IS::SlackNotConnected))
@@ -1504,7 +1521,17 @@ module decisionQueue {
   /// 行き先が消えていて、答えられない
   observation slackTargetGone = note == SlackRecorded(AS::SlackTargetGone)
   /// 送るときに認証が切れていた（再認証が必要にする）
-  observation slackSendLostAuth = note == SlackRecorded(AS::SlackAuthRejected)
+  observation slackSendLostAuth = match note {
+    | SlackRecorded(answer) => match answer {
+      | SlackAuthRejected(_) => true
+      | _ => false
+    }
+    | _ => false
+  }
+  /// 権限が足りないと分かり、再認証が必要にする（足りない権限の名前を出す）
+  observation slackScopeMissing = lastRun == Ran(IngestSlackWf) and db.sources.get(Slack) == NeedsReauth(ScopeMissing("chat:write"))
+  /// 別の人の Slack のトークンでは再接続しない
+  observation rejectedDifferentSlackAccount = lastRun == Rejected(ReconnectFailed(RS::DifferentSlackAccount))
   /// Slack の項目の完了は、何も送らない
   observation slackDoneSendsNothing = note == NothingSentNote and anyEntry(db.log, entry => entry.source == Slack and kindOf(entry.operation).contains(MarkDone) and entry.state == EntryFinalized)
 
@@ -1693,7 +1720,7 @@ module decisionQueue {
   run reconnectTest =
     init
       .then(runReconnect(Linear, RS::ReauthRejected))
-      .expect(and { lastRun == Rejected(ReconnectFailed(RS::ReauthFailed)), db.sources.get(Linear) == NeedsReauth })
+      .expect(and { lastRun == Rejected(ReconnectFailed(RS::ReauthFailed)), db.sources.get(Linear) == NeedsReauth(TokenRejected("expired")) })
       .then(runReconnect(Linear, RS::ReauthSucceeded))
       .expect(and { db.sources.get(Linear) == Connected, outbox == [SourceReconnected(Linear)] })
       .then(runReconnect(Slack, RS::ReauthSucceeded))
@@ -1859,7 +1886,7 @@ module decisionQueue {
       .then(replySend(0, GatewayUp))
       .expect(and { note == NothingSentNote, world.sendCalls == [], db.log[0].reflection == NotReflected })
       .then(runIngestLinear(IL::Unauthorized))
-      .expect(db.sources.get(Linear) == NeedsReauth)
+      .expect(db.sources.get(Linear) == NeedsReauth(TokenRejected("unauthorized")))
       .then(runIngestLinear(IL::Fetched([])))
       .expect(lastRun == Rejected(IngestLinearFailed(IL::LinearNotConnected)))
 
@@ -2019,7 +2046,11 @@ module decisionQueue {
       .then(runIngestSlack(IS::MessageSeen(slackMessage(SLACK_DM, 3))))
       .expect(and {
         note == SlackUpdatedNote,
-        db.queue == ALL_ITEMS.append({ ...DM2, sourceRef: SlackThread({ conversation: SLACK_DM, latest: 3 }) }),
+        db.queue == ALL_ITEMS.append({
+          ...DM2,
+          sourceRef: SlackThread(IS::refOf(slackMessage(SLACK_DM, 3))),
+          messages: [slackMessage(SLACK_DM, 2).line, slackMessage(SLACK_DM, 3).line],
+        }),
         db.awaiting == NoDialog,
         proposalOf(db, "sl-dm-2") == NoProposal,
         outbox == [ItemIngested("sl-dm-2"), ItemIngested("sl-dm-2")],
@@ -2142,11 +2173,11 @@ module decisionQueue {
   /// トークンが無効になったら、読み取りを止めて再認証を待つ。送るときに無効なら「送れなかった」にして再認証が必要にする
   run slackTokenRevokedTest =
     init
-      .then(runIngestSlack(IS::PollAuthFailed))
-      .expect(db.sources.get(Slack) == NeedsReauth)
+      .then(runIngestSlack(IS::PollAuthFailed(TokenRejected("token_revoked"))))
+      .expect(db.sources.get(Slack) == NeedsReauth(TokenRejected("token_revoked")))
       .then(runIngestSlack(IS::PollUnreachable))
       .expect(lastRun == Rejected(IngestSlackFailed(IS::SlackNotConnected)))
-      .then(runReconnect(Slack, RS::ReauthSucceeded))
+      .then(runReconnect(Slack, RS::SlackTokenOf(SLACK_ME)))
       .expect(and { db.sources.get(Slack) == Connected, outbox == [SourceReconnected(Slack)] })
       .then(runChooseAction("sl-release", SendReply))
       .then(runAnswerConfirmation(AC::Proceed))
@@ -2154,7 +2185,24 @@ module decisionQueue {
       .then(runFinalize)
       .then(replySend(0, GatewayUp))
       .then(slackPost(SlackAuthRevoked))
-      .expect(and { db.log[0].reflection == SendFailed, db.sources.get(Slack) == NeedsReauth, world.slackPosts.length() == 1 })
+      .expect(and { db.log[0].reflection == SendFailed, db.sources.get(Slack) == NeedsReauth(TokenRejected("token_revoked")), world.slackPosts.length() == 1 })
+
+  /// 権限が足りなければ、足りない権限の名前を持って再認証が必要にする。貼り直したトークンが別の人のもの、または持ち主の
+  /// 分からないものなら通さない（何も変えない）。同じ持ち主のトークンなら接続済みに戻る
+  run slackReconnectNeedsTheSameAccountTest =
+    init
+      .then(runIngestSlack(IS::PollAuthFailed(ScopeMissing("chat:write"))))
+      .expect(db.sources.get(Slack) == NeedsReauth(ScopeMissing("chat:write")))
+      .then(runReconnect(Slack, RS::SlackTokenOf(SLACK_OTHER)))
+      .expect(and { lastRun == Rejected(ReconnectFailed(RS::DifferentSlackAccount)), db == dbBefore, outbox == [] })
+      .then(runReconnect(Slack, RS::ReauthSucceeded))
+      .expect(and { lastRun == Rejected(ReconnectFailed(RS::ReauthFailed)), db == dbBefore })
+      .then(runReconnect(Slack, RS::SlackTokenOf(SLACK_ME)))
+      .expect(and {
+        db.sources.get(Slack) == Connected,
+        db.slackAccount == ConnectedAs(SLACK_ME),
+        outbox == [SourceReconnected(Slack)],
+      })
 
   /// スレッドが消えていたら、返信は「答えられなかった」になり、待ちを解消にする
   run slackDeletedThreadTest =

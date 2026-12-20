@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 use crate::domain::queue::{
-    BundledThread, Check, ConfirmDisplay, Connection, DestructiveChange, EntryState, Item,
-    ItemBody, Message, Notice, Outage, Question, Source, SourceRef, Sources, UnconfirmedDraft,
+    AuthProblem, BundledThread, Check, ConfirmDisplay, Connection, DestructiveChange, EntryState,
+    Item, ItemBody, Message, Notice, Outage, Question, ReactionPick, Source, SourceRef, Sources,
+    UnconfirmedDraft,
 };
 use crate::domain::simple_types::{ItemId, Timestamp, UntrustedText};
 use crate::domain::summarize_inflow::{DayCount, SourceCounts};
@@ -236,6 +237,7 @@ impl TryFrom<ItemDto> for Item {
             "thread" => ItemBody::Thread {
                 messages: messages(dto.thread, key)?,
                 draft: UnconfirmedDraft::new(need(dto.draft, key, "draft")?),
+                reaction: ReactionPick::NoReactionPicked,
             },
             "mail" => ItemBody::Mail {
                 messages: messages(dto.thread, key)?,
@@ -383,7 +385,7 @@ impl TryFrom<SampleDto> for SampleData {
                 "ok" => Connection::Connected,
                 "auth" => Connection::NeedsReauth(Outage {
                     since: time(&need(s.since, &s.id, "since")?)?,
-                    error: s.error.unwrap_or_default(),
+                    problem: AuthProblem::TokenRejected(s.error.unwrap_or_default()),
                 }),
                 other => return Err(error(format!("{}: unknown state {other}", s.id))),
             };

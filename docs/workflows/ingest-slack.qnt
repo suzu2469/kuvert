@@ -25,8 +25,9 @@ module ingestSlack {
   import queue.* from "./queue"
   import ingestHermes as IH from "./ingest-hermes"
 
-  /// Slack のメッセージ（腐敗防止層が API の応答から作る。取り込む種類のメッセージだけ）
-  type SlackMessage = { conversation: str, ts: int, itemId: ItemId }
+  /// Slack のメッセージ（腐敗防止層が API の応答から作る。取り込む種類のメッセージだけ）。line・label・permalink は
+  /// 画面に出すだけ（送り手の名前・時刻・本文、会話の名前、リンク）
+  type SlackMessage = { conversation: str, ts: int, itemId: ItemId, line: MessageLine, label: str, permalink: str }
 
   /// Slack の知らせ（SlackSignal）
   type SlackSignal =
@@ -34,8 +35,8 @@ module ingestSlack {
     | MessageSeen(SlackMessage)
     // 自分が Slack で答えた（upTo の ts までのメッセージに答えた）、またはメッセージ・スレッドが消えた（upTo は十分大きい ts）
     | WaitAnswered({ conversation: str, upTo: int })
-    // 認証が通らない・権限が足りない（invalid_auth・token_revoked・account_inactive・missing_scope）
-    | PollAuthFailed
+    // 認証が通らない・権限が足りない（invalid_auth・token_revoked・account_inactive・missing_scope）。理由つき
+    | PollAuthFailed(AuthProblem)
     // 回数の制限（HTTP 429。Retry-After まで待つ）
     | PollRateLimited
     // つながらない（通信・Slack の障害）
@@ -58,11 +59,15 @@ module ingestSlack {
     // つながらない
     | SlackUnreachable
 
-  /// メッセージ → 項目（ToItem）。下書きは空、リアクションは未選択、破壊的でないスレッド
+  /// メッセージの会話の参照（そのメッセージを最新として見る）
+  pure def refOf(m: SlackMessage): SlackThreadRef =
+    { conversation: m.conversation, latest: m.ts, label: m.label, permalink: m.permalink }
+
+  /// メッセージ → 項目（ToItem）。下書きは空、リアクションは未選択、破壊的でないスレッド。メッセージは表示に持つ
   pure def toItem(m: SlackMessage): Item = {
     id: m.itemId, source: Slack, kind: Thread, destructive: false,
-    draft: DraftText(""), questions: [], answers: Map(), sourceRef: SlackThread({ conversation: m.conversation, latest: m.ts }),
-    skipped: false, reaction: NoReactionPicked,
+    draft: DraftText(""), questions: [], answers: Map(), sourceRef: SlackThread(refOf(m)),
+    skipped: false, reaction: NoReactionPicked, messages: [m.line],
   }
 
   /// 項目が、この Slack の会話のものか
@@ -96,15 +101,15 @@ module ingestSlack {
       | GraceRunning(p) => isFor(p.item, conversation)
     }
 
-  /// 項目が新しいメッセージを見たことにする（下書き・選んだリアクション・後回しはそのまま）
+  /// 項目が新しいメッセージを見たことにする（下書き・選んだリアクション・後回しはそのまま。メッセージの表示は足す）
   pure def withLatest(target: Item, m: SlackMessage): Item =
-    { ...target, sourceRef: SlackThread({ conversation: m.conversation, latest: m.ts }) }
+    { ...target, sourceRef: SlackThread(refOf(m)), messages: target.messages.append(m.line) }
 
   /// ステップ1: 接続しているかを確かめる（EnsureConnected）
   pure def ensureConnected(db: Db): Result[Db, IngestSlackError] =
     match db.sources.get(Slack) {
       | Connected => Ok(db)
-      | NeedsReauth => Err(SlackNotConnected)
+      | NeedsReauth(_) => Err(SlackNotConnected)
     }
 
   /// 待ちを更新する（UpdateWait）。キュー・スヌーズ中の項目に新しいメッセージを見せ、その項目の提案を捨て
@@ -148,7 +153,7 @@ module ingestSlack {
     match ensureConnected(db) {
       | Err(error) => Err(error)
       | Ok(_) => match signal {
-        | PollAuthFailed => Ok({ db: { ...db, sources: db.sources.set(Slack, NeedsReauth) }, events: [] })
+        | PollAuthFailed(problem) => Ok({ db: { ...db, sources: db.sources.set(Slack, NeedsReauth(problem)) }, events: [] })
         | PollRateLimited => Err(SlackRateLimited)
         | PollUnreachable => Err(SlackUnreachable)
         | MessageSeen(m) => messageSeen(db, m)

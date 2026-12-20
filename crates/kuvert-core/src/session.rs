@@ -356,6 +356,14 @@ impl<E: Engine> Session<E> {
         }
     }
 
+    /// リアクションの絵文字を選ぶ（Slack の name）
+    pub fn pick_reaction(&mut self, name: &str) {
+        if let Some(id) = self.current().map(|item| item.id().clone()) {
+            self.engine
+                .change(Change::PickReaction(id, name.to_string()));
+        }
+    }
+
     pub fn answer_question(&mut self, index: usize, answer: QuestionAnswer) {
         if let Some(id) = self.current().map(|item| item.id().clone()) {
             self.engine

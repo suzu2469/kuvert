@@ -73,7 +73,13 @@ pub fn button_text(button: Button) -> ButtonText {
             ActionKind::Approve => t("承認", Some("check"), None, "承認する", "承認"),
             ActionKind::Merge => t("マージ", Some("merge"), None, "マージする", "マージ"),
             ActionKind::SendReply => t("送信", Some("send"), None, "送信する", "返信"),
-            ActionKind::React => t("OK を付ける", Some("thumb"), None, "付ける", "リアクション"),
+            ActionKind::React => t(
+                "リアクション",
+                Some("thumb"),
+                None,
+                "付ける",
+                "リアクション",
+            ),
             ActionKind::Allow => t("許可", Some("check"), None, "許可する", "許可"),
             ActionKind::Deny => t("拒否", Some("x"), Some('d'), "拒否する", "拒否"),
             ActionKind::AllowForSession => ButtonText {
@@ -202,14 +208,23 @@ pub fn verb(operation: &Operation) -> String {
     }
 }
 
-/// 監査ログの「外部への反映」。Hermes に返事しない操作は「反映しない」
+/// 監査ログの「外部への反映」。Hermes にも Slack にも送らない操作は「反映しない」
 pub fn reflection_text(entry: &AuditEntry) -> &'static str {
     match (plan_reply(entry), entry.reflection()) {
         (ReplyPlan::NoSend, _) => "反映しない",
-        (ReplyPlan::SendToHermes(_), Reflection::NotReflected) => "送信待ち",
-        (ReplyPlan::SendToHermes(_), Reflection::Reflected) => "届いた",
-        (ReplyPlan::SendToHermes(_), Reflection::SendFailed) => "送れなかった",
-        (ReplyPlan::SendToHermes(_), Reflection::NotAnswerable) => "答えられなかった",
+        (ReplyPlan::SendToHermes(_) | ReplyPlan::SendToSlack(_), Reflection::NotReflected) => {
+            "送信待ち"
+        }
+        (ReplyPlan::SendToHermes(_) | ReplyPlan::SendToSlack(_), Reflection::Reflected) => "届いた",
+        (ReplyPlan::SendToHermes(_) | ReplyPlan::SendToSlack(_), Reflection::SendFailed) => {
+            "送れなかった"
+        }
+        (ReplyPlan::SendToHermes(_) | ReplyPlan::SendToSlack(_), Reflection::NotAnswerable) => {
+            "答えられなかった"
+        }
+        (ReplyPlan::SendToHermes(_) | ReplyPlan::SendToSlack(_), Reflection::Unconfirmed) => {
+            "届いたか分からない"
+        }
     }
 }
 
@@ -236,6 +251,9 @@ pub fn confirm_view(preview: &Preview) -> ConfirmView {
                 ("操作".to_string(), label.clone()),
                 ("対象".to_string(), item.notice().reference.clone()),
             ];
+            if let Content::Reaction(r) = preview.content() {
+                rows.push(("絵文字".to_string(), format!("{} {}", r.emoji(), r.name())));
+            }
             if let Some(d) = &destructive {
                 rows.push(("破壊的変更".to_string(), d.clone()));
             }
@@ -245,7 +263,7 @@ pub fn confirm_view(preview: &Preview) -> ConfirmView {
     let body = match preview.content() {
         Content::ReplyBody(text) => Some(text.as_str().to_string()),
         Content::Instruction(text) => Some(text.as_str().to_string()),
-        Content::NoContent | Content::AgentAnswers(_) => None,
+        Content::NoContent | Content::AgentAnswers(_) | Content::Reaction(_) => None,
     };
     ConfirmView {
         title,

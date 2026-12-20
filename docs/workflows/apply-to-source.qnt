@@ -74,8 +74,8 @@ module applyToSource {
     | SlackOutcomeUnknown
     // 行き先がもうない（channel_not_found・thread_not_found・message_not_found・is_archived・スレッドのロック・not_in_channel）
     | SlackTargetGone
-    // 認証・権限（invalid_auth・token_revoked・account_inactive・missing_scope）
-    | SlackAuthRejected
+    // 認証・権限（invalid_auth・token_revoked・account_inactive・missing_scope）。理由つき
+    | SlackAuthRejected(AuthProblem)
 
   /// 依存の答え: Slack を読んで確かめる（FindMyPost。conversations.replies / conversations.history）。
   /// 記録の時刻より後の、自分の同じ文面の投稿（リアクションなら、そのメッセージへの自分の同じリアクション）があったか。
@@ -144,8 +144,8 @@ module applyToSource {
   pure def slackTarget(entry: LogEntry): SlackThreadRef =
     match entry.sourceRef {
       | SlackThread(r) => r
-      | HermesSession(_) => { conversation: "", latest: 0 }
-      | OtherRef => { conversation: "", latest: 0 }
+      | HermesSession(_) => { conversation: "", latest: 0, label: "", permalink: "" }
+      | OtherRef => { conversation: "", latest: 0, label: "", permalink: "" }
     }
 
   /// Slack に送る前に判断する（DecideSlackReply）: もう済んでいるか → 送りかけていたら確かめる → Slack 側で答え済みか →
@@ -209,7 +209,7 @@ module applyToSource {
           db: { ...settle(db, request.entryId, NotAnswerable), resolvedWaits: db.resolvedWaits.union(Set(request.itemId)) },
           events: [],
         }
-      | SlackAuthRejected => { db: { ...settle(db, request.entryId, SendFailed), sources: db.sources.set(Slack, NeedsReauth) }, events: [] }
+      | SlackAuthRejected(problem) => { db: { ...settle(db, request.entryId, SendFailed), sources: db.sources.set(Slack, NeedsReauth(problem)) }, events: [] }
     }
 
   /// 確かめた結果を記録する（RecordSlackCheck）。自分の投稿・リアクションがあれば「届いた」、なければ「送れなかった」

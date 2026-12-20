@@ -10,7 +10,9 @@
 //! - `answer <item> <question> <choice>` (indices), `write <item> <question> <text…>`,
 //!   `draft <item> <text…>`
 //! - `retry-proposal <item>`, `remake <item> <text…>`, `retry-reply <entry>`
-//! - `poll`, `reconcile`, `quit`
+//! - `react <item> <emoji name>` (pick a reaction), `slack-token <token>` (paste a Slack token),
+//!   `reconnect <slack|linear|hermes>`
+//! - `poll`, `poll-slack`, `reconcile`, `quit`
 //!
 //! Flags: `--hermes <command>` turns the Hermes integration on; `--webhook-port <port>`.
 //! The data directory and endpoints come from the test-only `KUVERT_*` variables.
@@ -22,8 +24,8 @@ use kuvert_core::command::{Change, Command, Request, WorkflowError};
 use kuvert_core::domain::answer_confirmation::ConfirmationAnswer;
 use kuvert_core::domain::choose_action::ChooseActionCommand;
 use kuvert_core::domain::queue::{
-    Awaiting, Content, DecisionQueue, EntryState, LinearTodo, PendingSlot, ProposalFailure,
-    ProposalState, QuestionAnswer, Reflection,
+    AuthProblem, Awaiting, Connection, Content, DecisionQueue, EntryState, ItemBody, LinearTodo,
+    PendingSlot, ProposalFailure, ProposalState, QuestionAnswer, Reflection, Source,
 };
 use kuvert_core::domain::remake_proposal::RemakeProposalCommand;
 use kuvert_core::domain::simple_types::{EntryId, ItemId, Timestamp};
@@ -49,6 +51,7 @@ fn content(c: &Content) -> Value {
         Content::ReplyBody(t) => json!({"reply": t.as_str()}),
         Content::Instruction(t) => json!({"instruction": t.as_str()}),
         Content::AgentAnswers(a) => json!({"answers": a.answers()}),
+        Content::Reaction(r) => json!({"reaction": r.name()}),
     }
 }
 
@@ -96,6 +99,7 @@ fn status(s: &Status) -> Value {
         },
         "webhook_url": s.webhook_url,
         "linear": link(&s.linear),
+        "slack": link(&s.slack),
         "claude": link(&s.claude),
         "models": s.models,
         "proposing": s.proposing.iter().map(ItemId::as_str).collect::<Vec<_>>(),
@@ -114,6 +118,20 @@ fn snapshot(rt: &Runtime) -> Value {
             "skipped": i.skipped(),
             "destructive": i.is_destructive(),
             "proposal": proposal(kuvert_core::domain::queue::proposal_of(db, i.id())),
+            "slack": i.source_ref().slack().map(|r| json!({
+                "channel": r.conversation.channel,
+                "thread_ts": r.conversation.thread_ts.as_ref().map(|t| t.as_str()),
+                "latest": r.latest.as_str(),
+                "label": r.label,
+                "permalink": r.permalink,
+            })),
+            "messages": match i.body() {
+                ItemBody::Thread { messages, .. } => messages
+                    .iter()
+                    .map(|m| json!({"from": m.from, "text": m.text.for_display()}))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            },
         })
     };
     json!({
@@ -144,9 +162,20 @@ fn snapshot(rt: &Runtime) -> Value {
                 Reflection::Reflected => "reflected",
                 Reflection::SendFailed => "send_failed",
                 Reflection::NotAnswerable => "not_answerable",
+                Reflection::Unconfirmed => "unconfirmed",
             },
         })).collect::<Vec<_>>(),
         "linear_cursor": db.linear_cursor().map(|c| c.updated_at().millis()),
+        "sources": Source::ALL.iter().map(|s| (format!("{s:?}"), match db.sources().get(*s) {
+            Connection::Connected => json!("connected"),
+            Connection::NeedsReauth(o) => match &o.problem {
+                AuthProblem::TokenRejected(code) => json!({"needs_reauth": code}),
+                AuthProblem::ScopeMissing(scope) => json!({"needs_reauth": "missing_scope", "scope": scope}),
+            },
+        })).collect::<serde_json::Map<_, _>>(),
+        "slack_account": db.slack_account().map(|a| json!({
+            "team": a.team_id, "user": a.user_id, "team_name": a.team_name, "user_name": a.user_name,
+        })),
         "outbox": rt.outbox_len(),
         "status": status(&rt.status()),
     })
@@ -235,6 +264,28 @@ fn run(rt: &mut Runtime, line: &str) -> Result<Value, String> {
         }
         ["poll"] => {
             rt.poll_linear();
+            Ok(json!({}))
+        }
+        ["poll-slack"] => {
+            rt.poll_slack();
+            Ok(json!({}))
+        }
+        ["react", item, name] => {
+            rt.change(Change::PickReaction(id(Some(item))?, (*name).to_owned()));
+            Ok(json!({}))
+        }
+        ["slack-token", token] => {
+            rt.set_secret(Secret::SlackUserToken, Some(token))?;
+            Ok(json!({}))
+        }
+        ["reconnect", source] => {
+            let source = match *source {
+                "slack" => Source::Slack,
+                "linear" => Source::Linear,
+                "hermes" => Source::Hermes,
+                other => return Err(format!("unknown source {other}")),
+            };
+            rt.request(Request::Reconnect(source));
             Ok(json!({}))
         }
         ["reconcile"] => {

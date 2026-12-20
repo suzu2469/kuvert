@@ -5,7 +5,8 @@
 
 use super::queue::{
     ActionKind, AgentAnswers, Awaiting, Basis, Confirmation, Content, DecisionQueue, Item,
-    Operation, Preview, Saved, actions_for, index_of, needs_confirm, start_grace, unanswered_count,
+    Operation, Preview, ReactionPick, Saved, SlackReaction, actions_for, index_of, needs_confirm,
+    start_grace, unanswered_count,
 };
 use super::simple_types::{InstructionText, ItemId, ReplyText, Timestamp};
 
@@ -31,6 +32,10 @@ pub enum ChooseActionError {
     BlankInstruction,
     /// 選択肢のある質問に答えていない（エージェントへの回答）
     UnansweredQuestions,
+    /// リアクションの絵文字をまだ選んでいない（リアクション）
+    NoReactionChosen,
+    /// 選んだ絵文字が、選べるリアクションの集合にない（リアクション）
+    ReactionNotOffered,
 }
 
 /// ステップ1: 確認中でないかを確かめる（EnsureNoDialog）
@@ -57,7 +62,8 @@ pub fn ensure_offered(target: &Item, kind: ActionKind) -> Result<ActionKind, Cho
     }
 }
 
-/// ステップ4: 操作の中身を作る（BuildContent）。送信と次の指示は空でない下書きから、回答は選択肢の質問すべての答えから
+/// ステップ4: 操作の中身を作る（BuildContent）。送信と次の指示は空でない下書きから、回答は選択肢の質問すべての答えから、
+/// リアクションは選んだ絵文字（選べる集合の中だけ）から
 pub fn build_content(target: &Item, kind: ActionKind) -> Result<Content, ChooseActionError> {
     match kind {
         ActionKind::SendReply => target
@@ -77,9 +83,14 @@ pub fn build_content(target: &Item, kind: ActionKind) -> Result<Content, ChooseA
                 Ok(Content::AgentAnswers(AgentAnswers::of(target)))
             }
         }
+        ActionKind::React => match target.reaction() {
+            ReactionPick::ReactionPicked(name) => SlackReaction::parse(name)
+                .map(Content::Reaction)
+                .ok_or(ChooseActionError::ReactionNotOffered),
+            ReactionPick::NoReactionPicked => Err(ChooseActionError::NoReactionChosen),
+        },
         ActionKind::Approve
         | ActionKind::Merge
-        | ActionKind::React
         | ActionKind::Allow
         | ActionKind::Deny
         | ActionKind::AllowForSession

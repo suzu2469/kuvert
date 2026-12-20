@@ -249,6 +249,10 @@ MUTATIONS = [
      "        awaiting: match db.awaiting { | Showing(preview) => if (isFor(preview.item, m.conversation)) NoDialog else db.awaiting | NoDialog => NoDialog },\n",
      "",
      "新しいメッセージが来ても、開いていた確認ダイアログをそのままにする"),
+    ("slackReconnectKeepsTheAccount", "decision-queue.qnt", "reconnect-source.qnt",
+     "| ConnectedAs(account) => if (account == owner) Ok(db.slackAccount) else Err(DifferentSlackAccount)",
+     "| ConnectedAs(account) => Ok(ConnectedAs(owner))",
+     "別の人の Slack のトークンを貼っても再接続を通す"),
 ]
 
 

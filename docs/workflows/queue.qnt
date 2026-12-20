@@ -15,9 +15,12 @@
 // - 項目の種類ごとに持つもの（下書きは Thread・Mail・完了報告・停止、質問は Clarify）は、ここでは1つのレコードに
 //   まとめた。Rust では種類ごとの enum にする（合意のまとめの「Rust への対応」）。
 // - ソースの参照（SourceRef）は、Hermes に返事をするのに要るもの（セッション）と、Slack の会話と、項目が見た最新の
-//   メッセージ（の ts）だけを書いた。実際は Linear の通知 ID、Hermes の prompt_id・execution_generation・質問の qid、
-//   Slack のチャンネル・スレッドの親の ts・リンクも持つ（infrastructure が使う）。
+//   メッセージ（の ts）と、Slack の項目の画面に出すもの（会話の名前、Slack で開くリンク）だけを書いた。実際は Linear の通知 ID、Hermes の prompt_id・execution_generation・質問の qid、
+//   Slack のチャンネル・スレッドの親の ts も持つ（infrastructure が使う）。Slack の会話（conversation）は、実際は
+//   チャンネルと、スレッドの親の ts（なければ「なし」）の組。DM はスレッドでなければその DM へ返す（合意 C4）。
 // - Slack の ts は、検査では会話をまたいで増える整数にした（実際は「秒.連番」の文字列。比べ方は同じ）。
+// - 画面に出すだけのもの（メッセージの送り手・時刻・本文、会話の名前、リンク、Slack のワークスペースとユーザー、
+//   再認証が必要な理由）は型に持つが、どの判断も読まない。比べるのは会話・ts・ID だけ。
 module queue {
 
   type Result[ok, err] = Ok(ok) | Err(err)
@@ -55,9 +58,15 @@ module queue {
   /// 未確認の下書き（UnconfirmedDraft）。ない（NoDraft）OR 下書きの文面
   type Draft = NoDraft | DraftText(str)
 
+  /// メッセージの表示（Message）。送り手の名前、時刻、本文。本文は信頼できない入力で、表示と AI への依頼（区切って）に
+  /// だけ使う。どの判断も読まない（3 回目。Slack の項目の画面に出す）
+  type MessageLine = { from: str, at: Time, text: str }
+
   /// Slack の会話の参照（SlackThreadRef）。conversation は返信の行き先（DM、またはチャンネルとスレッドの親）を1つの
-  /// 文字列で表したもの。latest は、この項目が見た、他の人の最新のメッセージの ts（リアクションはこのメッセージに付ける）
-  type SlackThreadRef = { conversation: str, latest: int }
+  /// 文字列で表したもの。latest は、この項目が見た、他の人の最新のメッセージの ts（リアクションはこのメッセージに付ける）。
+  /// label は画面に出す会話の名前（#チャンネル、または DM の相手の名前）、permalink は「Slack で開く」のリンク（最新の
+  /// メッセージ）。どちらも表示だけ
+  type SlackThreadRef = { conversation: str, latest: int, label: str, permalink: str }
 
   /// ソースの参照（SourceRef）= Hermes のセッション OR Slack の会話 OR それ以外
   type SourceRef = HermesSession(str) | SlackThread(SlackThreadRef) | OtherRef
@@ -82,6 +91,8 @@ module queue {
     skipped: bool,
     // 選んだリアクション（リアクションを選べる項目だけが使う）
     reaction: ReactionPick,
+    // メッセージ（スレッド・メールの画面に出す。表示だけ）
+    messages: List[MessageLine],
   }
 
   /// 操作の中身（Content）= なし OR 返信の本文 OR エージェントへの回答 OR エージェントへの次の指示
@@ -170,8 +181,18 @@ module queue {
     endsAt: Time,
   }
 
-  /// ソースの接続（Connection）= 接続済み OR 再認証が必要
-  type Connection = Connected | NeedsReauth
+  /// 再認証が必要な理由（AuthProblem）= トークン・キーが無効（Slack の invalid_auth・token_revoked・account_inactive、
+  /// Linear の unauthorized。そのコード）OR 権限が足りない（足りない権限の名前。Slack の missing_scope）。画面に出すだけ（合意 C8）
+  type AuthProblem = TokenRejected(str) | ScopeMissing(str)
+
+  /// ソースの接続（Connection）= 接続済み OR 再認証が必要（その理由）
+  type Connection = Connected | NeedsReauth(AuthProblem)
+
+  /// Slack のトークンの持ち主（SlackAccount）。ワークスペースとユーザーの ID（auth.test。画面には名前も出す）
+  type SlackAccount = { team: str, user: str }
+
+  /// Slack の接続先（SlackAccountState）= まだトークンを貼っていない OR この持ち主のトークンで接続した
+  type SlackAccountState = NoSlackAccount | ConnectedAs(SlackAccount)
 
   /// 他のワークフローに知らせるイベント
   type QueueEvent =
@@ -201,6 +222,8 @@ module queue {
     slackCovered: str -> int,
     log: List[LogEntry],
     sources: Source -> Connection,
+    // Slack のトークンの持ち主（再接続は同じ持ち主のときだけ通す。合意 C8）
+    slackAccount: SlackAccountState,
     settings: Settings,
   }
 
